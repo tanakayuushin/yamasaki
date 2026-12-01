@@ -145,7 +145,8 @@
       "変更前"
     ],
     "UnlabeledMaxDaysBefore": 45,
-    "UnlabeledMaxDaysAfter": 7
+    "UnlabeledMaxDaysAfter": 7,
+    "FallbackPrevMonthUntilDay": 10
   },
   "Storage": {
     "Root": "..\\テスト格納",

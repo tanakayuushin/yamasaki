@@ -30,6 +30,9 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 $Flow = $Config.Flow
+# 請求日を読み取れないとき、受信した日がこの日までなら「前の月」の請求書として扱う（0 でこの扱いをやめる。設定になければ 10）
+$FallbackPrevDay = 10
+if ($null -ne $Config.InvoiceDate -and $null -ne $Config.InvoiceDate.FallbackPrevMonthUntilDay) { $FallbackPrevDay = [int]$Config.InvoiceDate.FallbackPrevMonthUntilDay }
 # 請求書サービスのリンクと言えるURLの目印（設定になければ、LinkPatterns から、どのサイトにもある「download」を除いたもの）
 $StrongLinkPatterns = @($Flow.StrongLinkPatterns | Where-Object { $_ })
 if ($StrongLinkPatterns.Count -eq 0) { $StrongLinkPatterns = @($Flow.LinkPatterns | Where-Object { $_ -and ([string]$_) -ne 'download' }) }
@@ -311,11 +314,16 @@ function Find-YearlessDate {
     if ($before -le 0) { $before = 45 }
     $after = [int]$Config.InvoiceDate.UnlabeledMaxDaysAfter
     if ($after -le 0) { $after = 7 }
+    # 年月日として読める日付の場所（その一部を、年のない日付として読み直さないため）
+    $spans = @()
+    foreach ($p in $DatePatterns) { foreach ($fm in [regex]::Matches($t, $p)) { $spans += [pscustomobject]@{ From = $fm.Index; To = ($fm.Index + $fm.Length) } } }
     $cands = @()
-    foreach ($m in [regex]::Matches($t, '(?<![\d年/.\-])(?<m>\d{1,2})月(?<d>\d{1,2})日')) {
+    foreach ($m in [regex]::Matches($t, '(?<![\d/.\-])(?<m>\d{1,2})月(?<d>\d{1,2})日')) {
         $mo = ConvertTo-Int $m.Groups['m'].Value
         $d  = ConvertTo-Int $m.Groups['d'].Value
         if ($mo -lt 1 -or $mo -gt 12 -or $d -lt 1 -or $d -gt 31) { continue }
+        $pos = $m.Index
+        if (@($spans | Where-Object { $pos -ge $_.From -and $pos -lt $_.To }).Count -gt 0) { continue }
         $from = [Math]::Max(0, $m.Index - 12)
         $ctx = $t.Substring($from, $m.Index - $from)
         if (Test-ContainsAny $ctx $excludes) { continue }
@@ -388,7 +396,29 @@ function Get-DateMissReason {
     }
     if ($ymNotes.Count -gt 0) { return '年と月だけで日がない：' + ((@($ymNotes.Keys) | Sort-Object) -join '／') }
     if ($t -match '(?<![\d/.\-])\d{2}[/.\-]\d{1,2}[/.\-]\d{1,2}(?!\d)') { return '年が2けたの日付（26/10/31 のような形）' }
-    if ($t -match '\d{1,2}月\d{1,2}日') { return '年のない日付だけ（○月○日）' }
+    $mdNotes = @{}
+    foreach ($m in [regex]::Matches($t, '(?<m>\d{1,2})月(?<d>\d{1,2})日')) {
+        $mo = ConvertTo-Int $m.Groups['m'].Value
+        $d  = ConvertTo-Int $m.Groups['d'].Value
+        if ($mo -lt 1 -or $mo -gt 12 -or $d -lt 1 -or $d -gt 31) { $mdNotes['ありえない月日'] = $true; continue }
+        $from = [Math]::Max(0, $m.Index - 12)
+        $prev = ''
+        if ($m.Index -gt 0) { $prev = $t.Substring($m.Index - 1, 1) }
+        if ($prev -match '[\d/.\-]') { $mdNotes['直前が数字や記号'] = $true; continue }
+        if (Test-ContainsAny ($t.Substring($from, $m.Index - $from)) $excludes) { $mdNotes['支払期限などの見出しの後'] = $true; continue }
+        $bestGap = $null
+        foreach ($y in @(($Received.Year - 1), $Received.Year, ($Received.Year + 1))) {
+            try { $dt = (Get-Date -Year $y -Month $mo -Day $d).Date } catch { continue }
+            $gap = ($dt - $Received.Date).TotalDays
+            if ($null -eq $bestGap -or [Math]::Abs($gap) -lt [Math]::Abs($bestGap)) { $bestGap = $gap }
+        }
+        if ($null -eq $bestGap) { $mdNotes['ありえない月日'] = $true }
+        elseif ($bestGap -gt 7) { $mdNotes['受信日より8日以上あと'] = $true }
+        elseif ($bestGap -lt -45) { $mdNotes['受信日より46日以上前'] = $true }
+        elseif ($prev -eq '年') { $mdNotes['直前が「年」（年の数字を読めていない）'] = $true }
+        else { $mdNotes['条件に合うのに使われていない'] = $true }
+    }
+    if ($mdNotes.Count -gt 0) { return '年のない日付だけ：' + ((@($mdNotes.Keys) | Sort-Object) -join '／') }
     if ($t -match '\d{1,2}月(分|度)') { return '月だけ（「○月分」「○月度」）' }
     return '日付らしい文字が見当たらない'
 }
@@ -1281,7 +1311,13 @@ function Get-MailJudgement {
         if ($dated) { $invDate = [datetime]$dated.Date; $row.請求日 = $invDate.ToString('yyyy/MM/dd'); $row.DateSource = '年月日' }
         elseif ($monthOnly) { $invDate = [datetime]$monthOnly.MonthDate; $row.請求日 = $invDate.ToString('yyyy/MM') + '（月だけ読み取り）'; $row.DateSource = [string]$monthOnly.MonthSource }
         else {
-            $invDate = $Received; $row.請求日 = '読み取れず（受信した月で処理）'; $row.DateSource = '受信した月'
+            if ($Received.Day -le $FallbackPrevDay) {
+                # 月初めに届いた請求書は、前の月の請求書であることが多い
+                $invDate = $Received.Date.AddDays(1 - $Received.Day).AddMonths(-1)
+                $row.請求日 = "読み取れず（受信が月初め（$FallbackPrevDay 日まで）のため、前の月で処理）"; $row.DateSource = '受信の前の月（月初めの受信）'
+            } else {
+                $invDate = $Received; $row.請求日 = '読み取れず（受信した月で処理）'; $row.DateSource = '受信した月'
+            }
             $dm = @($attObjs | Where-Object { $_.Level -eq 'strong' }) | Select-Object -First 1
             if ($dm) { if ($dm.DateMiss) { $row.DateMiss = [string]$dm.DateMiss } else { $row.DateMiss = '添付の文字をほとんど読み取れていない' } }
         }
@@ -1649,7 +1685,7 @@ else {
             $same = @(@($row.Hashes) | Where-Object { $_ -and $humanHashes.ContainsKey([string]$_) }).Count
             if ($same -gt 0) { $row.優先度 = '低（同じ添付ファイルが、処理済みのメールにある）' }
             elseif ($row.判定 -eq '処理する') {
-                if ($row.CopyFolderName -and ([string]$row.請求日 -match '^\d{4}/\d{2}') -and -not $humanFolders.ContainsKey([string]$row.CopyFolderName)) { $row.優先度 = "低（請求日の月の控えフォルダ「$($row.CopyFolderName)」がない）" }
+                if ($row.CopyFolderName -and -not $humanFolders.ContainsKey([string]$row.CopyFolderName)) { $row.優先度 = "低（コピー先の月の控えフォルダ「$($row.CopyFolderName)」がない）" }
                 else { $row.優先度 = '高（請求書と判断）' }
             }
             elseif ($row.判定 -eq '要確認（リンク）' -and $row.LinkWeak) { $row.優先度 = '低（リンクが請求書用かは不明）' }
@@ -1725,10 +1761,10 @@ else {
             }
             $op = @($only | Where-Object { $_.判定 -eq '処理する' })
             if ($op.Count -gt 0) {
-                Write-Host '「処理する」の、請求書に書かれた日付の月ごと:'
-                foreach ($g in ($op | Group-Object { $d = [string]$_.請求日; if ($d -match '^\d{4}/\d{2}') { $d.Substring(0, 7) } else { '読み取れず' } } | Sort-Object Name)) {
-                    $parts = @($g.Group | Group-Object { ([string]$_.受信日時).Substring(0, 7) } | Sort-Object Name | ForEach-Object { "$($_.Name) 受信 $($_.Count)" })
-                    Write-Host ("  請求日 {0} : {1} 件（{2}）" -f $g.Name, $g.Count, ($parts -join '、'))
+                Write-Host '「処理する」の、ツールが決めたコピー先の月ごと（月の読み取り方別）:'
+                foreach ($g in ($op | Group-Object CopyFolderName | Sort-Object { ConvertTo-Int ([string]$_.Name -replace '\D', '') })) {
+                    $parts = @($g.Group | Group-Object DateSource | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
+                    Write-Host ("  {0} : {1} 件（{2}）" -f $g.Name, $g.Count, ($parts -join '、'))
                 }
             }
         }
