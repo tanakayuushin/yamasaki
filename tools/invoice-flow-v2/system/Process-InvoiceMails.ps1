@@ -323,7 +323,26 @@ function Get-DateMissReason {
         if ($earlier -gt 0 -and $later -gt 0) { return '年月日はあるが、受信日より46日以上前と、8日以上あとの日付だけ' + $hasLabel }
         return '年月日はあるが、ありえない日付か、1年以上離れた日付だけ' + $hasLabel
     }
-    if ($t -match '(20\d{2}|令和(\d{1,2}|元)|(?<![A-Za-z\d])R\d{1,2})年?[/.\-]?\d{1,2}月') { return '年と月だけで、日がない（「○年○月分」など）' }
+    # 年と月だけの記載：なぜ月として使えなかったかを分ける
+    $recvIndex = $Received.Year * 12 + $Received.Month
+    $ymNotes = @{}
+    foreach ($m in [regex]::Matches($t, '(?:(?<![\d\-/.])(?<y>20\d{2})|令和(?<r>\d{1,2}|元)|(?<![A-Za-z\d])R(?<r2>\d{1,2}))(?<sep>年|[/.\-])?(?<m>\d{1,2})月')) {
+        if ($m.Groups['y'].Success) { $y = ConvertTo-Int $m.Groups['y'].Value }
+        elseif ($m.Groups['r2'].Success) { $y = 2018 + (ConvertTo-Int $m.Groups['r2'].Value) }
+        elseif ($m.Groups['r'].Value -eq '元') { $y = 2019 }
+        else { $y = 2018 + (ConvertTo-Int $m.Groups['r'].Value) }
+        $mo = ConvertTo-Int $m.Groups['m'].Value
+        if ($mo -lt 1 -or $mo -gt 12) { continue }
+        $diff = ($y * 12 + $mo) - $recvIndex
+        $from = [Math]::Max(0, $m.Index - 12)
+        if ($m.Groups['sep'].Value -ne '年') { $ymNotes['年の字がない形（2026/10月 など）'] = $true }
+        elseif (Test-ContainsAny ($t.Substring($from, $m.Index - $from)) $excludes) { $ymNotes['支払期限などの見出しの後'] = $true }
+        elseif ($diff -eq 1) { $ymNotes['受信した月の翌月'] = $true }
+        elseif ($diff -gt 1) { $ymNotes['受信した月の2か月以上あと'] = $true }
+        elseif ($diff -lt -2) { $ymNotes['受信した月の3か月以上前'] = $true }
+        else { $ymNotes['条件に合うのに使われていない'] = $true }
+    }
+    if ($ymNotes.Count -gt 0) { return '年と月だけで日がない：' + ((@($ymNotes.Keys) | Sort-Object) -join '／') }
     if ($t -match '(?<![\d/.\-])\d{2}[/.\-]\d{1,2}[/.\-]\d{1,2}(?!\d)') { return '年が2けたの日付（26/10/31 のような形）' }
     if ($t -match '\d{1,2}月\d{1,2}日') { return '年のない日付だけ（○月○日）' }
     if ($t -match '\d{1,2}月(分|度)') { return '月だけ（「○月分」「○月度」）' }
@@ -1699,6 +1718,7 @@ else {
                     $ok = @($g.Group | Where-Object { [string]$_.CopyFolderName -eq [string]$_.フォルダ }).Count
                     $okAll += $ok
                     Write-Host ("  {0} : {1} 件中 {2} 件が人と同じフォルダ" -f $g.Name, $g.Count, $ok)
+                    foreach ($g3 in ($g.Group | Where-Object { [string]$_.CopyFolderName -ne [string]$_.フォルダ -and $_.DateMiss } | Group-Object DateMiss | Sort-Object Count -Descending)) { Write-Host ("      違ったものの、読み取れなかった理由 {0} 件 : {1}" -f $g3.Count, $g3.Name) }
                     foreach ($g2 in ($g.Group | Where-Object { [string]$_.CopyFolderName -ne [string]$_.フォルダ } | Group-Object { "ツール「$($_.CopyFolderName)」（受信 " + ([string]$_.受信日時).Substring(0, 7) + "）→ 人「$($_.フォルダ)」" } | Sort-Object Name)) { Write-Host ("      違い {0} 件 : {1}" -f $g2.Count, $g2.Name) }
                 }
                 Write-Host ("  合計 : {0} 件中 {1} 件が人と同じフォルダ" -f $mp.Count, $okAll)
