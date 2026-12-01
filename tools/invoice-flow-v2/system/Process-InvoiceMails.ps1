@@ -574,7 +574,7 @@ function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
         フォルダ = ''; 照合 = ''; 分類項目 = ''; フラグ = ''
-        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''
     }
 }
 
@@ -1048,6 +1048,7 @@ function Get-MailJudgement {
         $read = 0
         $ownIssued = $false
         foreach ($a in $attObjs) {
+            if ($CheckMode) { try { $row.Hashes += (Get-FileSha256 $a.Temp) } catch { } }   # 照合用：同じ添付かどうかを見分ける指紋
             $text = $null
             if ($read -lt [int]$Flow.MaxAttachmentsToRead -and [double]$a.Size -le [double]$Flow.MaxFileMB * 1MB) {
                 $read++
@@ -1466,8 +1467,24 @@ else {
             $nr.受信日時 = $h.Received.ToString('yyyy/MM/dd HH:mm'); $nr.差出人 = $h.Sender; $nr.件名 = $h.Subject; $nr.フォルダ = $h.Folder; $nr.分類項目 = $h.Categories
             $out.Add($nr)
         }
+        # 「ツールだけ」のメールを、見る順に分ける
+        $humanHashes = @{}; $humanFolders = @{}
+        foreach ($hk in @($human.Keys)) { if ($human[$hk].Folder) { $humanFolders[[string]$human[$hk].Folder] = $true } }
+        foreach ($row in $out) { if ($row.照合 -like '一致*' -or $row.照合 -like '取りこぼし*') { foreach ($hh in @($row.Hashes)) { if ($hh) { $humanHashes[[string]$hh] = $true } } } }
+        foreach ($row in $out) {
+            if ($row.照合 -notlike 'ツールだけ*') { continue }
+            $same = @(@($row.Hashes) | Where-Object { $_ -and $humanHashes.ContainsKey([string]$_) }).Count
+            if ($same -gt 0) { $row.優先度 = '低（同じ添付ファイルが、処理済みのメールにある）' }
+            elseif ($row.判定 -eq '処理する') {
+                if ($row.CopyFolderName -and ([string]$row.請求日 -match '^\d{4}/\d{2}') -and -not $humanFolders.ContainsKey([string]$row.CopyFolderName)) { $row.優先度 = "低（請求日の月の控えフォルダ「$($row.CopyFolderName)」がない）" }
+                else { $row.優先度 = '高（請求書と判断）' }
+            }
+            elseif ($row.判定 -eq '要確認（リンク）' -and $row.LinkWeak) { $row.優先度 = '低（リンクが請求書用かは不明）' }
+            else { $row.優先度 = '中' }
+        }
+        $porder = @{ '高' = 0; '中' = 1; '低' = 2 }
         $corder = @{ '取りこぼし' = 0; '元のメールが見つからない' = 1; 'ツールだけ（人は未処理）' = 2; 'スキップ（設定で飛ばすメール）' = 3; '一致' = 4 }
-        $csorted = @($out | Sort-Object @{ Expression = { $k = ([string]$_.照合 -replace '（件名か受信日時が控えと違う）', ''); if ($corder.ContainsKey($k)) { $corder[$k] } else { 0 } } }, @{ Expression = { $_.受信日時 }; Descending = $true })
+        $csorted = @($out | Sort-Object @{ Expression = { $k = ([string]$_.照合 -replace '（件名か受信日時が控えと違う）', ''); if ($corder.ContainsKey($k)) { $corder[$k] } else { 0 } } }, @{ Expression = { $pk = ([string]$_.優先度 + ' ').Substring(0, 1); if ($porder.ContainsKey($pk)) { $porder[$pk] } else { 9 } } }, @{ Expression = { $_.受信日時 }; Descending = $true })
         $nMatch = @($csorted | Where-Object { $_.照合 -like '一致*' }).Count
         $nMiss  = @($csorted | Where-Object { $_.照合 -like '取りこぼし*' }).Count
         $nGone  = @($csorted | Where-Object { $_.照合 -like '元のメール*' }).Count
@@ -1479,7 +1496,7 @@ else {
         $note = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメールで、人が処理したもの $($human.Count) 件と、ツールが拾うものを、メールの識別番号で1通ずつ突き合わせました（何も変更していません）。" +
                 "一致 $nMatch 件／取りこぼし $nMiss 件／元のメールが見つからない $nGone 件／スキップ $nSkip 件／ツールだけ $nOnly 件。"
         if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル')
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル')
 
         Write-Host ''
         Write-Host '================ 照合 ================'
@@ -1523,6 +1540,11 @@ else {
             }
         }
         if ($only.Count -gt 0) {
+            Write-Host '見る順（優先度）ごと:'
+            foreach ($g in ($only | Group-Object 優先度 | Sort-Object @{ Expression = { $pk = ([string]$_.Name + " ").Substring(0, 1); if ($porder.ContainsKey($pk)) { $porder[$pk] } else { 9 } } }, Name)) {
+                $parts = @($g.Group | Group-Object 差出人の区分 | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
+                Write-Host ("  {0} : {1} 件（{2}）" -f $g.Name, $g.Count, ($parts -join '、'))
+            }
             Write-Host '差出人ごと（人が処理したメールと同じ差出人か、業者一覧にあるか）:'
             foreach ($g in ($only | Group-Object 差出人の区分 | Sort-Object Count -Descending)) {
                 $parts = @($g.Group | Group-Object 判定 | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
@@ -1556,7 +1578,7 @@ else {
             $mp = @($matched | Where-Object { $_.判定 -eq '処理する' })
             if ($mp.Count -gt 0) {
                 Write-Host '「処理する」の、請求書の日付の月と、人がコピーしたフォルダ:'
-                foreach ($g in ($mp | Group-Object { $d = [string]$_.請求日; $m = if ($d -match '^\d{4}/\d{2}') { $d.Substring(0, 7) } else { '読み取れず' }; "請求日 $m → フォルダ「$($_.フォルダ)」" } | Sort-Object Name)) { Write-Host ("  {0} : {1} 件" -f $g.Name, $g.Count) }
+                foreach ($g in ($mp | Group-Object { $d = [string]$_.請求日; $m = if ($d -match '^\d{4}/\d{2}') { $d.Substring(0, 7) } else { '読み取れず（受信 ' + ([string]$_.受信日時).Substring(0, 7) + '）' }; "請求日 $m → フォルダ「$($_.フォルダ)」" } | Sort-Object Name)) { Write-Host ("  {0} : {1} 件" -f $g.Name, $g.Count) }
             }
         }
         $missed = @($csorted | Where-Object { $_.照合 -like '取りこぼし*' })
