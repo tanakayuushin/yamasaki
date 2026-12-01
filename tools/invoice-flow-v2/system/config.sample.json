@@ -10,7 +10,7 @@
     "CopyRoot": "受信トレイ\\99.テスト",
     "CopyFolderName": "{M}月分",
     "ExcludeRoots": [],
-    "MarkCategory": "請求書コピー済",
+    "MarkCategory": "自動確認済み",
     "MarkOriginal": false,
     "SkipCategories": [
       "対象外"
