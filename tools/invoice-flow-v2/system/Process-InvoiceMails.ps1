@@ -16,7 +16,7 @@
   Windows PowerShell 5.1 と、デスクトップ版（従来の）Outlook が必要。
 #>
 [CmdletBinding()]
-param([string]$ConfigPath = '', [switch]$Check, [switch]$Compare)
+param([string]$ConfigPath = '', [switch]$Check, [switch]$Compare, [switch]$Unmark)
 
 $ErrorActionPreference = 'Stop'
 
@@ -1374,7 +1374,7 @@ $outlook = New-Object -ComObject Outlook.Application
 $ns      = $outlook.GetNamespace('MAPI')
 $mailbox = [string]$Olk.Mailbox
 $markCategory = [string]$Olk.MarkCategory
-$markOriginal = $true
+$markOriginal = $false
 if ($null -ne $Olk.MarkOriginal) { $markOriginal = [bool]$Olk.MarkOriginal }
 $copied = @{}
 $copyLabel = [string]$Olk.CopyRoot
@@ -1388,6 +1388,126 @@ $fatal = ''
 $logDir = Resolve-LocalPath ([string]$Config.Log.Folder)
 if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss')
+
+if ($Unmark) {
+    # =======================================================================
+    # 分類を外す：以前の実行で元のメール（コピー元）に付いた、しるしの分類項目を外す。ほかの分類項目は残す
+    # =======================================================================
+    if (-not $markCategory) { Write-Host 'config.json の Outlook.MarkCategory が空のため、外す分類項目がありません。'; exit 0 }
+    $months = [int]$Config.Check.MonthsBack
+    if ($months -le 0) { $months = 6 }
+    $since  = (Get-Date).Date.AddMonths(0 - $months)
+    $filter = "[ReceivedTime] >= '" + $since.ToString('g') + "'"
+    $seen = @{}
+    try {
+        # ツールのコピー先が同じメールボックスの中にあるときは、そこは調べない（コピーのしるしは残す）
+        $excludePaths = @()
+        if (-not [string]$Olk.CopyMailbox) {
+            $ef = Get-OutlookFolderByPath $ns $mailbox ([string]$Olk.CopyRoot) $false
+            if ($ef) { $excludePaths += [string]$ef.FolderPath }
+        }
+        # 調べる場所：検索フォルダーと、設定のフォルダ（中のフォルダも含む）
+        $places = @()
+        $sfName = [string]$Olk.SearchFolderName
+        if ($sfName) { $sf = Find-SearchFolder $ns $mailbox $sfName; if ($sf) { $places += $sf } }
+        foreach ($fp in @($Olk.Folders)) {
+            $fd = Get-OutlookFolderByPath $ns $mailbox ([string]$fp) $false
+            if ($fd) { $places += @(Get-AllFolders $fd $true) }
+        }
+        if ($places.Count -eq 0) { throw '調べるフォルダが見つかりません（config.json の Outlook の設定を確認してください）。' }
+        foreach ($place in $places) {
+            $placePath = ''
+            try { $placePath = [string]$place.FolderPath } catch { }
+            Write-Host ('メールを確認中: ' + $placePath)
+            try { $items = $place.Items.Restrict($filter) } catch { $items = $place.Items }
+            foreach ($mail in $items) {
+                try {
+                    if ($mail.Class -ne 43) { continue }
+                    $count++
+                    if (($count % 50) -eq 0) { Write-Progress -Activity 'メールを確認中' -Status "$count 件目" }
+                    $cats = @(Get-CategoryList ([string]$mail.Categories))
+                    if ($cats -notcontains $markCategory) { continue }
+                    $eid = [string]$mail.EntryID
+                    if ($seen.ContainsKey($eid)) { continue }
+                    $mailFolder = ''; $mailStore = ''
+                    try {
+                        $parent = $mail.Parent
+                        $mailFolder = [string]$parent.FolderPath
+                        $mailStore  = [string]$parent.StoreID
+                        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($parent)
+                    } catch { }
+                    $inExcluded = $false
+                    foreach ($ep in $excludePaths) { if ($mailFolder -and $mailFolder.StartsWith($ep)) { $inExcluded = $true } }
+                    if ($inExcluded) { continue }
+                    $seen[$eid] = $true
+                    $r = New-Row
+                    $r.判定 = '分類を外す'
+                    $r.受信日時 = ([datetime]$mail.ReceivedTime).ToString('yyyy/MM/dd HH:mm'); $r.差出人 = [string]$mail.SenderName; $r.件名 = [string]$mail.Subject
+                    $r.フォルダ = $mailFolder; $r.分類項目 = ($cats -join ', '); $r.EntryID = $eid; $r.StoreID = $mailStore
+                    $rows.Add($r)
+                }
+                catch { if (Test-OutlookDisconnected $_) { throw } }
+                finally {
+                    try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($mail) } catch { }
+                    if (($count % 200) -eq 0) { [GC]::Collect(); [GC]::WaitForPendingFinalizers() }
+                }
+            }
+        }
+    }
+    catch {
+        if (Test-OutlookDisconnected $_) { $fatal = 'Outlook との接続が途中で切れました（Outlook が閉じた可能性があります）。' }
+        else { $fatal = "途中で止まりました: $($_.Exception.Message)" }
+    }
+    Write-Progress -Activity 'メールを確認中' -Completed
+    if ($fatal) { Write-Host $fatal -ForegroundColor Red; Write-Host '何も変更せずに終了します。'; exit 1 }
+
+    $ucols = @('判定', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '結果')
+    $htmlPath = Join-Path $logDir ("分類を外す_$stamp.html")
+    $csvPath  = Join-Path $logDir ("分類を外す_$stamp.csv")
+    Write-Host ''
+    Write-Host "調べたメール : $count 件（$($since.ToString('yyyy/MM/dd')) 以降に受信）"
+    Write-Host "分類「$markCategory」が付いているメール : $($rows.Count) 件"
+    if ($rows.Count -eq 0) {
+        Write-Host '外すメールはありません。何も変更せずに終了します。'
+        exit 0
+    }
+    Write-Report $rows $htmlPath $csvPath '分類を外す：予定の一覧' "分類「$markCategory」が付いているメール $($rows.Count) 件です。まだ何も変更していません。" $ucols
+    try { Start-Process -FilePath $htmlPath } catch { }
+    Write-Host "一覧 : $htmlPath"
+    Write-Host ''
+    Write-Host "この $($rows.Count) 件のメールから、分類「$markCategory」だけを外します（ほかの分類項目は残します）。"
+    Write-Host "分類項目の一覧（色を決める一覧）にも「$markCategory」があれば、そこからも消します。"
+    $answer = Read-Host '実行する場合は yes と入力して Enter（それ以外は何もせず終了）'
+    if ($answer -ne 'yes') { Write-Host '何も変更せずに終了しました。'; exit 0 }
+    $i = 0
+    foreach ($r in $rows) {
+        $i++
+        Write-Progress -Activity '実行中' -Status "$i / $($rows.Count)" -PercentComplete (100 * $i / $rows.Count)
+        try {
+            if ($r.StoreID) { $mail = $ns.GetItemFromID($r.EntryID, $r.StoreID) } else { $mail = $ns.GetItemFromID($r.EntryID) }
+            $left = @(Get-CategoryList ([string]$mail.Categories) | Where-Object { $_ -ne $markCategory })
+            $mail.Categories = ($left -join ', ')
+            $mail.Save()
+            $r.結果 = '完了（分類を外した）'
+            try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($mail) } catch { }
+        }
+        catch { $r.結果 = 'エラー：' + $_.Exception.Message }
+    }
+    Write-Progress -Activity '実行中' -Completed
+    $listNote = ''
+    try { if ($ns.Categories.Item($markCategory)) { $ns.Categories.Remove($markCategory); $listNote = "分類項目の一覧からも「$markCategory」を消しました。" } } catch { }
+    $okCount = @($rows | Where-Object { $_.結果 -like '完了*' }).Count
+    $ngCount = @($rows | Where-Object { $_.結果 -like 'エラー*' }).Count
+    Write-Report $rows $htmlPath $csvPath '分類を外す：実行結果' "分類「$markCategory」を外しました。完了 $okCount 件、エラー $ngCount 件。$listNote" $ucols
+    Write-Host ''
+    Write-Host '================ 結果 ================'
+    Write-Host "完了   : $okCount 件" -ForegroundColor Green
+    if ($ngCount -gt 0) { Write-Host "エラー : $ngCount 件（一覧の「結果」を見てください）" -ForegroundColor Red }
+    if ($listNote) { Write-Host $listNote }
+    Write-Host "結果の一覧 : $htmlPath"
+    try { Start-Process -FilePath $htmlPath } catch { }
+    exit 0
+}
 
 if ($Check) {
     # =======================================================================
@@ -1481,8 +1601,8 @@ else {
             exit 1
         }
     }
-    # しるしの分類項目を、コピー元（受信トレイ側の本物のメール）にも付けるか。false ならコピー先にだけ付ける
-    $markOriginal = $true
+    # しるしの分類項目を、コピー元（受信トレイ側の本物のメール）にも付けるか。false（初期値）ならコピー先にだけ付ける
+    $markOriginal = $false
     if ($null -ne $Olk.MarkOriginal) { $markOriginal = [bool]$Olk.MarkOriginal }
     $copyLabel = [string]$Olk.CopyRoot
     if ([string]$Olk.CopyMailbox) { $copyLabel = $copyMailbox + '\' + [string]$Olk.CopyRoot }
@@ -1913,7 +2033,7 @@ else {
             # 3. 実行（コピー → 格納 → 分類項目）
             # -------------------------------------------------------------------
             $copyRoot = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $true
-            if ($markCategory) { try { if (-not $ns.Categories.Item($markCategory)) { [void]$ns.Categories.Add($markCategory) } } catch { try { [void]$ns.Categories.Add($markCategory) } catch { } } }
+            if ($markCategory -and $markOriginal) { try { if (-not $ns.Categories.Item($markCategory)) { [void]$ns.Categories.Add($markCategory) } } catch { try { [void]$ns.Categories.Add($markCategory) } catch { } } }
             $i = 0
             foreach ($row in $todo) {
                 $i++

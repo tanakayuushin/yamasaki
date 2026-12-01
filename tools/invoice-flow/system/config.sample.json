@@ -11,7 +11,7 @@
     "CopyFolderName": "{M}月分",
     "ExcludeRoots": [],
     "MarkCategory": "請求書コピー済",
-    "MarkOriginal": true,
+    "MarkOriginal": false,
     "SkipCategories": [
       "対象外"
     ]
