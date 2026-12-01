@@ -768,8 +768,10 @@ $DatePatterns = @(
     '(?<![\d\-/.])(?<y>20\d{2})[/.\-](?<m>\d{1,2})[/.\-](?<d>\d{1,2})(?!\d)',
     '(?<![A-Za-z\d])R(?<r>\d{1,2})[/.\-](?<m>\d{1,2})[/.\-](?<d>\d{1,2})(?!\d)'
 )
+$script:LastIgnoredDate = ''   # 直前の Find-InvoiceDate で「請求日として使わなかった、見出しのない日付」
 function Find-InvoiceDate {
     param([string]$Text, [datetime]$Received)
+    $script:LastIgnoredDate = ''
     $t = ConvertTo-MatchText $Text
     if (-not $t) { return $null }
     $labels   = @($Config.InvoiceDate.Labels | ForEach-Object { ConvertTo-MatchText $_ } | Where-Object { $_ })
@@ -794,9 +796,21 @@ function Find-InvoiceDate {
         }
     }
     if ($cands.Count -eq 0) { return $null }
+    # ① 「請求日」「発行日」などの見出しのすぐ後の日付
     $pick = @($cands | Where-Object { $_.Labeled } | Sort-Object Pos) | Select-Object -First 1
-    if (-not $pick) { $pick = @($cands | Sort-Object Pos) | Select-Object -First 1 }
-    return $pick.Date
+    if ($pick) { return $pick.Date }
+    # ② 見出しのない日付は、受信日に近いものだけ請求日とみなす（別の意味の日付を拾わないため）
+    $before = [int]$Config.InvoiceDate.UnlabeledMaxDaysBefore
+    if ($before -le 0) { $before = 45 }
+    $after = [int]$Config.InvoiceDate.UnlabeledMaxDaysAfter
+    if ($after -le 0) { $after = 7 }
+    $ordered = @($cands | Sort-Object Pos)
+    foreach ($c in $ordered) {
+        $gap = ($c.Date - $Received.Date).TotalDays
+        if ($gap -ge (0 - $before) -and $gap -le $after) { return $c.Date }
+    }
+    $script:LastIgnoredDate = $ordered[0].Date.ToString('yyyy-MM-dd')
+    return $null
 }
 
 # ---------------------------------------------------------------------------
@@ -864,6 +878,7 @@ function Get-InvoiceFeatures {
     $regs = @([regex]::Matches($t, 'T\d{13}') | ForEach-Object { $_.Value } | Select-Object -Unique)
     $amt  = Find-TotalAmount $t
     $d    = Find-InvoiceDate $Text $Received
+    $ignored = [string]$script:LastIgnoredDate
     $ds = ''
     if ($d) { $ds = $d.ToString('yyyy-MM-dd') }
     # 中に出てくる業者一覧の会社名（請求書には発行した会社の名前が載っている）
@@ -874,18 +889,19 @@ function Get-InvoiceFeatures {
     }
     $vn = @($vn | Select-Object -Unique)
     $ba = Find-BankAccounts $t
-    return (($regs -join '|') + ';' + [string]$amt + ';' + $ds + ';' + ($vn -join '|') + ';' + ($ba.Numbers -join '|') + ';' + ($ba.Texts -join '|'))
+    return (($regs -join '|') + ';' + [string]$amt + ';' + $ds + ';' + ($vn -join '|') + ';' + ($ba.Numbers -join '|') + ';' + ($ba.Texts -join '|') + ';' + $ignored)
 }
 function ConvertFrom-Features {
     param([string]$s)
     $p = ([string]$s) -split ';'
-    $o = [pscustomobject]@{ Regs = @(); Amount = [long]0; Date = ''; Vendors = @(); Accounts = @(); AccountTexts = @() }
+    $o = [pscustomobject]@{ Regs = @(); Amount = [long]0; Date = ''; Vendors = @(); Accounts = @(); AccountTexts = @(); Ignored = '' }
     if ($p.Count -ge 1 -and $p[0]) { $o.Regs = @($p[0] -split '\|' | Where-Object { $_ }) }
     if ($p.Count -ge 2 -and $p[1]) { $o.Amount = [long]$p[1] }
     if ($p.Count -ge 3) { $o.Date = [string]$p[2] }
     if ($p.Count -ge 4 -and $p[3]) { $o.Vendors = @($p[3] -split '\|' | Where-Object { $_ }) }
     if ($p.Count -ge 5 -and $p[4]) { $o.Accounts = @($p[4] -split '\|' | Where-Object { $_ }) }
     if ($p.Count -ge 6 -and $p[5]) { $o.AccountTexts = @($p[5] -split '\|') }
+    if ($p.Count -ge 7) { $o.Ignored = [string]$p[6] }
     return $o
 }
 # 同じ請求書とみなす：金額が一致し、登録番号か日付も一致／または登録番号と日付の両方が一致
@@ -919,8 +935,8 @@ function Get-AttachmentFinding {
     elseif ($A.Kind -eq 'ZIP') { $how = 'ZIPの中のファイル名' }
     $path = Save-AttTemp $A
     $hash = Get-FileSha256 $path
-    $dateKey = "$hash#month"
-    $featKey = "$hash#feat3"
+    $dateKey = "$hash#month2"
+    $featKey = "$hash#feat4"
     if ($script:InspectCache.ContainsKey($hash) -and $script:InspectCache.ContainsKey($dateKey) -and $script:InspectCache.ContainsKey($featKey)) {
         $cm = $null
         if ($script:InspectCache[$dateKey]) { $cm = [datetime]::ParseExact([string]$script:InspectCache[$dateKey], 'yyyy-MM', $null) }
@@ -1480,6 +1496,7 @@ try {
                     # 請求月 = 請求書に書かれた日付の月（請求書のファイルを文字認識などで読む）
                     $invMonth = $null
                     $invDate = ''
+                    $ignoredDate = ''
                     if ($mode -ne 'link' -and $Insp.Enabled) {
                         foreach ($a in $files) {
                             if ($a.Kind -eq 'ZIP') { continue }
@@ -1490,6 +1507,7 @@ try {
                                 if ($fi.Feat) { $invDate = [string](ConvertFrom-Features $fi.Feat).Date }
                                 break
                             }
+                            elseif ($fi.Feat -and -not $ignoredDate) { $ignoredDate = [string](ConvertFrom-Features $fi.Feat).Ignored }
                         }
                     }
                     # 請求書の日付と、メールの受信日が大きく離れていないか（既定は2か月以上）
@@ -1514,7 +1532,7 @@ try {
                             if ($copyMonth -gt $received.Month) { $cy = $received.Year - 1 } else { $cy = $received.Year }
                             $months = @((Get-Date -Year $cy -Month $copyMonth -Day 1).Date) + @($months | Where-Object { $_.Month -ne $copyMonth })
                         }
-                        $monthSource = '推測（請求書の日付を読み取れず）'
+                        $monthSource = '推測（請求日の記載が見つからず）'
                         if ($mode -eq 'link') {
                             # リンクの請求書：メール本文に請求日などがあれば、その月を最初に探す
                             $md = Find-InvoiceDate "$subject`n$newBody" $received
@@ -1658,6 +1676,9 @@ try {
                         if ($files.Count -gt 1) { $storeNote = Join-Notes @($storeNote, 'どの添付が請求書か分からないため、どれか1つが格納されていれば「済」としています') }
                     }
                     if ($storeJudge -eq '未' -and $hasDefect) { $storeJudge = '不備(再発行待ち)' }
+                    if (-not $invMonth -and $ignoredDate) {
+                        $storeNote = Join-Notes @($storeNote, "請求書に書かれている日付（$($ignoredDate -replace '-', '/')）は、見出しがなく受信日と離れているため、請求日として使っていません")
+                    }
 
                     # --- 振込先口座（これまでの請求書と同じか） ---
                     $acctText = ''; $acctChanged = $false

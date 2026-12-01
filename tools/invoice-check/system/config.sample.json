@@ -109,8 +109,16 @@
       "納品日",
       "有効期限",
       "締日",
-      "締切日"
-    ]
+      "締切日",
+      "比較元",
+      "元請求",
+      "前回請求",
+      "訂正前",
+      "修正前",
+      "変更前"
+    ],
+    "UnlabeledMaxDaysBefore": 45,
+    "UnlabeledMaxDaysAfter": 7
   },
   "Caution": {
     "BankChangeKeywords": [
