@@ -1,0 +1,132 @@
+{
+  "Outlook": {
+    "Mailbox": "",
+    "SearchFolderName": "",
+    "Folders": [
+      "受信トレイ"
+    ],
+    "MonthsBack": 1,
+    "CopyMailbox": "",
+    "CopyRoot": "受信トレイ\\99.テスト",
+    "CopyFolderName": "{M}月分",
+    "ExcludeRoots": [],
+    "MarkCategory": "請求書コピー済",
+    "MarkOriginal": true,
+    "SkipCategories": [
+      "対象外"
+    ]
+  },
+  "Flow": {
+    "Keyword1": [
+      "請求"
+    ],
+    "Keyword2": [
+      "請求書"
+    ],
+    "SkipKeywords": [],
+    "MinImageBytes": 30000,
+    "MaxPdfPages": 2,
+    "MaxAttachmentsToRead": 5,
+    "MaxFileMB": 15,
+    "MaxZipEntries": 20,
+    "MaxZipMB": 50,
+    "OtherDocTypes": [
+      "見積書",
+      "注文請書",
+      "注文書",
+      "発注書",
+      "納品書",
+      "領収書",
+      "検収書",
+      "契約書"
+    ],
+    "EvidenceWords": [
+      "ご請求金額",
+      "御請求金額",
+      "請求金額",
+      "ご請求額",
+      "請求額",
+      "合計",
+      "税込",
+      "消費税",
+      "お支払期限",
+      "支払期限",
+      "振込先"
+    ],
+    "LinkPatterns": [
+      "bill-one",
+      "invoice",
+      "seikyu",
+      "misoca",
+      "freee",
+      "moneyforward",
+      "bakuraku",
+      "rakuraku",
+      "download"
+    ],
+    "LinkContextKeywords": [
+      "請求書",
+      "ダウンロード",
+      "ログイン",
+      "確認はこちら",
+      "こちらから"
+    ],
+    "LinkContextChars": 80,
+    "IgnoreUrlPatterns": [
+      "unsubscribe",
+      "privacy",
+      "facebook\\.com",
+      "twitter\\.com",
+      "x\\.com",
+      "instagram\\.com",
+      "linkedin\\.com",
+      "maps\\.google"
+    ]
+  },
+  "OwnCompanyNames": [],
+  "InvoiceDate": {
+    "Labels": [
+      "請求日",
+      "発行日",
+      "請求書発行日",
+      "発行年月日",
+      "請求年月日",
+      "作成日",
+      "日付"
+    ],
+    "ExcludeLabels": [
+      "支払期限",
+      "お支払期限",
+      "支払期日",
+      "お支払日",
+      "支払日",
+      "振込期限",
+      "振込期日",
+      "納期",
+      "納品日",
+      "有効期限",
+      "締日",
+      "締切日",
+      "比較元",
+      "元請求",
+      "前回請求",
+      "訂正前",
+      "修正前",
+      "変更前"
+    ],
+    "UnlabeledMaxDaysBefore": 45,
+    "UnlabeledMaxDaysAfter": 7
+  },
+  "Storage": {
+    "Root": "..\\テスト格納",
+    "YearFolder": "{yyyy}",
+    "MonthFolder": "{M}月"
+  },
+  "Check": {
+    "Folder": "受信トレイ\\請求書",
+    "MonthsBack": 6
+  },
+  "Log": {
+    "Folder": "..\\結果"
+  }
+}

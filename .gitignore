@@ -11,3 +11,8 @@ tools/invoice-flow/system/config.json
 tools/invoice-flow/結果/
 tools/invoice-flow/テスト格納/
 請求メール処理.zip
+tools/invoice-flow-v2/system/config.json
+tools/invoice-flow-v2/system/ocr_cache/
+tools/invoice-flow-v2/結果/
+tools/invoice-flow-v2/テスト格納/
+請求メール処理_添付判定版.zip
