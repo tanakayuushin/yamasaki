@@ -163,6 +163,11 @@
       ".pptm"
     ]
   },
+  "AccountCheck": {
+    "Enabled": true,
+    "HistoryMonths": 3,
+    "MaxHistoryFiles": 600
+  },
   "Storage": {
     "RootPath": "\\\\fileserver\\share\\請求書PDF",
     "SearchMonthOffsets": [

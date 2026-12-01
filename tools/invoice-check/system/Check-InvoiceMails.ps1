@@ -316,8 +316,12 @@ function Get-ContentCandidates {
 $script:ContentOcrCount = 0
 function Get-StoredFeatures {
     param($File)
-    $key = 'feat2|' + $File.FullName + '|' + $File.Length + '|' + $File.LastWriteTimeUtc.Ticks
-    if ($script:InspectCache.ContainsKey($key)) { return [string]$script:InspectCache[$key] }
+    $key = 'feat3|' + $File.FullName + '|' + $File.Length + '|' + $File.LastWriteTimeUtc.Ticks
+    if ($script:InspectCache.ContainsKey($key)) {
+        $cached = [string]$script:InspectCache[$key]
+        Add-StoredIndex $File $cached
+        return $cached
+    }
     if (-not (Initialize-Ocr)) { return $null }
     $feat = ''
     $tmp = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '.pdf')
@@ -327,6 +331,7 @@ function Get-StoredFeatures {
     } catch { $feat = '' }
     finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     $script:InspectCache[$key] = $feat
+    Add-StoredIndex $File $feat
     $script:ContentOcrCount++
     if (($script:ContentOcrCount % 20) -eq 0) { Write-Host "  格納場所のPDFを文字認識中... $($script:ContentOcrCount) 件" }
     return $feat
@@ -404,6 +409,112 @@ function Find-LinkFileByName {
     if ($after.Count -gt 0) { return [pscustomobject]@{ Result = '済(推定)'; How = 'ファイル名に取引先名があり、メール受信後に保存されたファイルあり'; Path = ($after -join ' | ') } }
     if ($before.Count -gt 0) { return [pscustomobject]@{ Result = '要確認'; How = 'ファイル名に取引先名があるファイルはあるが、メールより前に保存されたもの（前の請求書かもしれません）'; Path = ($before -join ' | ') } }
     return $null
+}
+
+# ---------------------------------------------------------------------------
+# 振込先口座の変更の検出：格納済みの過去の請求書（文字認識の記録）と、今回の請求書の口座を比べる
+# ---------------------------------------------------------------------------
+$script:StoredIndex = @{}          # 格納場所のPDF → 読み取った内容
+$script:StoredIndexLoaded = $false
+$script:NormNames = @{}
+$script:MonthFolderCache = @{}
+function Add-StoredIndex {
+    param($File, [string]$Feat)
+    if ($Feat) { $script:StoredIndex[$File.FullName] = [pscustomobject]@{ File = $File; F = (ConvertFrom-Features $Feat) } }
+}
+# 以前の実行で読み取り済みのPDFを、読み直さずに取り込む
+function Initialize-StoredIndex {
+    if ($script:StoredIndexLoaded) { return }
+    $script:StoredIndexLoaded = $true
+    foreach ($f in (Get-AllStorageFiles)) {
+        if ($f.Extension -ine '.pdf') { continue }
+        $key = 'feat3|' + $f.FullName + '|' + $f.Length + '|' + $f.LastWriteTimeUtc.Ticks
+        if ($script:InspectCache.ContainsKey($key)) { Add-StoredIndex $f ([string]$script:InspectCache[$key]) }
+    }
+}
+function Get-NormName {
+    param($File)
+    if (-not $script:NormNames.ContainsKey($File.FullName)) { $script:NormNames[$File.FullName] = ConvertTo-MatchText $File.Name }
+    return $script:NormNames[$File.FullName]
+}
+function Get-MonthFoldersCached {
+    param([datetime]$Month)
+    $k = $Month.ToString('yyyyMM')
+    if (-not $script:MonthFolderCache.ContainsKey($k)) { $script:MonthFolderCache[$k] = @(Find-MonthFolders $Month) }
+    return $script:MonthFolderCache[$k]
+}
+# 過去の口座を知るために読み取るPDF：受信月とその前 HistoryMonths か月のフォルダ ＋ ファイル名に会社名が入ったPDF
+function Get-AccountHistoryCandidates {
+    param([datetime]$Received, [string[]]$NameKeys)
+    $folders = @()
+    $base = (Get-Date -Year $Received.Year -Month $Received.Month -Day 1).Date
+    for ($o = 0; $o -le [int]$Config.AccountCheck.HistoryMonths; $o++) { $folders += @(Get-MonthFoldersCached ($base.AddMonths(-$o))) }
+    $keys = @($NameKeys | Where-Object { $_ -and $_.Length -ge 2 })
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($f in (Get-AllStorageFiles)) {
+        if ($f.Extension -ine '.pdf') { continue }
+        if ((Test-InFolders $f.FullName $folders) -or ($keys.Count -gt 0 -and (Test-ContainsAny (Get-NormName $f) $keys))) { $list.Add($f) }
+    }
+    return @($list | Sort-Object LastWriteTime -Descending | Select-Object -First ([int]$Config.AccountCheck.MaxHistoryFiles))
+}
+function Test-OneDigitDiff {
+    param([string]$X, [string]$Y)
+    if ($X.Length -ne $Y.Length) { return $false }
+    $d = 0
+    for ($i = 0; $i -lt $X.Length; $i++) { if ($X[$i] -ne $Y[$i]) { $d++ } }
+    return ($d -eq 1)
+}
+# 今回の請求書（$Cur）の口座を、同じ業者の過去の請求書と比べる
+#   同じ業者＝登録番号が同じ（なければ、PDFの中やファイル名の会社名が同じ）
+#   過去＝このメールより前に格納されていた、または請求書の日付が15日以上前のもの（今回の請求書自身は除く）
+function Test-AccountChange {
+    param($Cur, [string[]]$NameKeys, [datetime]$Received, [string[]]$SkipPaths)
+    Initialize-StoredIndex
+    $keys = @($NameKeys | Where-Object { $_ -and $_.Length -ge 2 })
+    $byReg = @(); $byName = @()
+    foreach ($e in $script:StoredIndex.Values) {
+        $sf = $e.F
+        if ($sf.Accounts.Count -eq 0) { continue }
+        if ($SkipPaths -contains $e.File.FullName) { continue }
+        if ($Cur.Date -and $sf.Date -and $Cur.Date -eq $sf.Date) { continue }
+        if ((Test-UsableFeatures $Cur) -and (Test-SameInvoice $Cur $sf)) { continue }
+        $older = ($e.File.LastWriteTime -lt $Received)
+        if (-not $older -and $Cur.Date -and $sf.Date) {
+            $older = ([datetime]::ParseExact($sf.Date, 'yyyy-MM-dd', $null) -le [datetime]::ParseExact($Cur.Date, 'yyyy-MM-dd', $null).AddDays(-15))
+        }
+        if (-not $older) { continue }
+        if (@($Cur.Regs | Where-Object { $sf.Regs -contains $_ }).Count -gt 0) { $byReg += $e; continue }
+        if ($keys.Count -gt 0) {
+            if (@($sf.Vendors | Where-Object { $keys -contains $_ }).Count -gt 0 -or (Test-ContainsAny (Get-NormName $e.File) $keys)) { $byName += $e }
+        }
+    }
+    $hist = $byReg; $how = '登録番号'
+    if ($hist.Count -eq 0) { $hist = $byName; $how = '会社名' }
+    $now = (@($Cur.AccountTexts | Where-Object { $_ }) -join '、')
+    if (-not $now) { $now = ($Cur.Accounts -join '、') }
+    $res = [pscustomobject]@{ Status = 'nohistory'; Now = $now; Before = ''; Count = $hist.Count; How = $how }
+    if ($hist.Count -eq 0) { return $res }
+    $known = @{}
+    foreach ($e in $hist) {
+        for ($i = 0; $i -lt $e.F.Accounts.Count; $i++) {
+            $n = $e.F.Accounts[$i]
+            if ($known.ContainsKey($n)) { continue }
+            $txt = $n
+            if ($i -lt $e.F.AccountTexts.Count -and $e.F.AccountTexts[$i]) { $txt = $e.F.AccountTexts[$i] }
+            $known[$n] = $txt
+        }
+    }
+    $res.Before = (@($known.Values | Select-Object -First 3) -join '、')
+    $common = @($Cur.Accounts | Where-Object { $known.ContainsKey($_) })
+    $new    = @($Cur.Accounts | Where-Object { -not $known.ContainsKey($_) })
+    if ($common.Count -gt 0 -and $new.Count -eq 0) { $res.Status = 'same' }
+    elseif ($common.Count -gt 0) { $res.Status = 'added' }
+    else {
+        $near = $false
+        foreach ($n in $new) { foreach ($k in @($known.Keys)) { if (Test-OneDigitDiff $n $k) { $near = $true } } }
+        if ($near) { $res.Status = 'near' } else { $res.Status = 'changed' }
+    }
+    return $res
 }
 
 function Test-InFolders {
@@ -713,6 +824,38 @@ function Find-TotalAmount {
     return 0
 }
 
+# 振込先の口座番号を読み取る（空白を除いた文字から）。Numbers＝比べる用（先頭の0を除く）、Texts＝表示用
+$AccountPatterns = @(
+    '(?<t>普通|当座|貯蓄|\(普\)|\(当\))\)?(?:預金)?\)?(?:口座)?(?:番号)?(?:No\.?)?[:.]?(?<n>\d{6,8})(?!\d)',
+    '口座(?:番号|No\.?)[:.]?(?<t>普通|当座)?(?:預金)?[:.]?(?<n>\d{6,8})(?!\d)',
+    '記号(?<k>\d{5})-?\d?番号(?<n>\d{6,8})(?!\d)'
+)
+$BankPattern = '(?<b>[\p{L}]{1,12}?(?:銀行|信用金庫|信金|信用組合|労働金庫|農協|農業協同組合))(?<s>[\p{L}]{0,10}?(?:支店|出張所|営業部|本店))?'
+function Find-BankAccounts {
+    param([string]$t)
+    $nums = @(); $texts = @()
+    foreach ($p in $AccountPatterns) {
+        foreach ($m in [regex]::Matches($t, $p, 'IgnoreCase')) {
+            $n = $m.Groups['n'].Value.TrimStart('0')
+            if (-not $n -or $nums -contains $n) { continue }
+            $from = [Math]::Max(0, $m.Index - 24)
+            $look = $t.Substring($from, $m.Index - $from)
+            $bank = ''
+            $bms = [regex]::Matches($look, $BankPattern)
+            if ($bms.Count -gt 0) {
+                $bm = $bms[$bms.Count - 1]
+                $bank = ($bm.Groups['b'].Value -replace '^(お?振込先|取引銀行|銀行名|振込口座|お?振込|口座)', '') + $bm.Groups['s'].Value
+            }
+            if ($m.Groups['k'].Success) { $bank = 'ゆうちょ銀行 記号' + $m.Groups['k'].Value }
+            $typ = ($m.Groups['t'].Value -replace '[()]', '')
+            $disp = ((@($bank, $typ, $m.Groups['n'].Value) | Where-Object { $_ }) -join ' ') -replace '[;|]', ''
+            $nums += $n
+            $texts += $disp
+        }
+    }
+    return [pscustomobject]@{ Numbers = $nums; Texts = $texts }
+}
+
 # 文字 → 「登録番号|登録番号;金額;日付」の形の文字列
 function Get-InvoiceFeatures {
     param([string]$Text, [datetime]$Received)
@@ -730,16 +873,19 @@ function Get-InvoiceFeatures {
         elseif ($v.Core -and $v.Core.Length -ge 2 -and $t.Contains((ConvertTo-MatchText $v.Name))) { $vn += $v.Core }
     }
     $vn = @($vn | Select-Object -Unique)
-    return (($regs -join '|') + ';' + [string]$amt + ';' + $ds + ';' + ($vn -join '|'))
+    $ba = Find-BankAccounts $t
+    return (($regs -join '|') + ';' + [string]$amt + ';' + $ds + ';' + ($vn -join '|') + ';' + ($ba.Numbers -join '|') + ';' + ($ba.Texts -join '|'))
 }
 function ConvertFrom-Features {
     param([string]$s)
     $p = ([string]$s) -split ';'
-    $o = [pscustomobject]@{ Regs = @(); Amount = [long]0; Date = ''; Vendors = @() }
+    $o = [pscustomobject]@{ Regs = @(); Amount = [long]0; Date = ''; Vendors = @(); Accounts = @(); AccountTexts = @() }
     if ($p.Count -ge 1 -and $p[0]) { $o.Regs = @($p[0] -split '\|' | Where-Object { $_ }) }
     if ($p.Count -ge 2 -and $p[1]) { $o.Amount = [long]$p[1] }
     if ($p.Count -ge 3) { $o.Date = [string]$p[2] }
     if ($p.Count -ge 4 -and $p[3]) { $o.Vendors = @($p[3] -split '\|' | Where-Object { $_ }) }
+    if ($p.Count -ge 5 -and $p[4]) { $o.Accounts = @($p[4] -split '\|' | Where-Object { $_ }) }
+    if ($p.Count -ge 6 -and $p[5]) { $o.AccountTexts = @($p[5] -split '\|') }
     return $o
 }
 # 同じ請求書とみなす：金額が一致し、登録番号か日付も一致／または登録番号と日付の両方が一致
@@ -774,7 +920,7 @@ function Get-AttachmentFinding {
     $path = Save-AttTemp $A
     $hash = Get-FileSha256 $path
     $dateKey = "$hash#month"
-    $featKey = "$hash#feat2"
+    $featKey = "$hash#feat3"
     if ($script:InspectCache.ContainsKey($hash) -and $script:InspectCache.ContainsKey($dateKey) -and $script:InspectCache.ContainsKey($featKey)) {
         $cm = $null
         if ($script:InspectCache[$dateKey]) { $cm = [datetime]::ParseExact([string]$script:InspectCache[$dateKey], 'yyyy-MM', $null) }
@@ -1095,7 +1241,7 @@ function Test-OutlookDisconnected {
 # 一覧の列
 # ---------------------------------------------------------------------------
 $Columns = @('結果', 'やること', '受信日時', '請求月', '取引先', '業者一覧', '件名', '差出人', '差出人アドレス', '対応段階', '確認者', '不備', '特定案件',
-             '種別', '検出根拠', '注意', 'コピー', 'コピー先', '格納', '格納ファイル', '探したフォルダ', '返信',
+             '種別', '検出根拠', '注意', '振込先口座', 'コピー', 'コピー先', '格納', '格納ファイル', '探したフォルダ', '返信',
              'コピー先フラグ', 'コピー元フラグ', '添付ファイル', 'リンク先', '備考', 'Outlookフォルダ', 'EntryID', 'StoreID')
 function New-Row {
     $r = [ordered]@{}
@@ -1500,6 +1646,63 @@ try {
                     }
                     if ($storeJudge -eq '未' -and $hasDefect) { $storeJudge = '不備(再発行待ち)' }
 
+                    # --- 振込先口座（これまでの請求書と同じか） ---
+                    $acctText = ''; $acctChanged = $false
+                    if ($Config.AccountCheck.Enabled -and $Insp.Enabled) {
+                        $cur = [pscustomobject]@{ Regs = @(); Amount = [long]0; Date = ''; Vendors = @(); Accounts = @(); AccountTexts = @() }
+                        $featList = @()
+                        foreach ($a in $files) {
+                            if ($a.Kind -eq 'ZIP') { continue }
+                            if ([double]$a.Att.Size -gt [double]$Insp.MaxFileMB * 1MB) { continue }
+                            $fi = Get-AttachmentFinding $a $received
+                            if ($fi.Feat) { $featList += [string]$fi.Feat }
+                        }
+                        $featList += [string](Get-InvoiceFeatures "$subject`n$newBody" $received)   # メール本文に書かれた口座も見る
+                        foreach ($fs in $featList) {
+                            if (-not $fs) { continue }
+                            $fo = ConvertFrom-Features $fs
+                            $cur.Regs    = @($cur.Regs + $fo.Regs | Select-Object -Unique)
+                            $cur.Vendors = @($cur.Vendors + $fo.Vendors | Select-Object -Unique)
+                            if (-not $cur.Date -and $fo.Date) { $cur.Date = $fo.Date }
+                            if ($cur.Amount -le 0 -and $fo.Amount -gt 0) { $cur.Amount = $fo.Amount }
+                            for ($i = 0; $i -lt $fo.Accounts.Count; $i++) {
+                                if ($cur.Accounts -contains $fo.Accounts[$i]) { continue }
+                                $cur.Accounts += $fo.Accounts[$i]
+                                if ($i -lt $fo.AccountTexts.Count) { $cur.AccountTexts += $fo.AccountTexts[$i] } else { $cur.AccountTexts += $fo.Accounts[$i] }
+                            }
+                        }
+                        if ($cur.Accounts.Count -gt 0) {
+                            # 業者を見分ける会社名：請求書の中の会社名 ＋ 差出人が業者一覧にある場合の会社名 ＋ 件名・本文の会社名
+                            $nameKeys = @($cur.Vendors)
+                            $ctx = ConvertTo-MatchText "$subject $newBody $senderNm"
+                            $adrLow = ([string]$senderAdr).ToLower()
+                            foreach ($v in (Get-VendorList)) {
+                                if (-not $v.Core -or $v.Core.Length -lt 2) { continue }
+                                if (($v.Mails -contains $adrLow) -or ($v.Core.Length -ge 3 -and $ctx.Contains($v.Core))) { $nameKeys += $v.Core }
+                            }
+                            if ($vendor -and $vendor.FileKeywords) { $nameKeys += @($vendor.FileKeywords | ForEach-Object { ConvertTo-MatchText $_ }) }
+                            $nameKeys = @($nameKeys | Where-Object { $_ } | Select-Object -Unique)
+
+                            if ($cur.Regs.Count -eq 0 -and $nameKeys.Count -eq 0) {
+                                $acctText = "照合なし（どの業者の請求書か特定できませんでした）。今回：$(@($cur.AccountTexts) -join '、')"
+                            } else {
+                                # 過去の請求書を読み取る（読み取り済みのものは読み直さない）
+                                if (Initialize-Ocr) { foreach ($c in @(Get-AccountHistoryCandidates $received $nameKeys)) { [void](Get-StoredFeatures $c) } }
+                                $skip = @($storePaths | ForEach-Object { ([string]$_) -split ' \| ' })
+                                $ac = Test-AccountChange $cur $nameKeys $received $skip
+                                if ($ac.Status -eq 'changed') {
+                                    $acctChanged = $true
+                                    $acctText = "要注意：これまでの請求書と違う口座（今回：$($ac.Now) ／ これまで：$($ac.Before)）。過去の請求書 $($ac.Count) 件と比較（$($ac.How)で照合）"
+                                    $warn += "振込先口座がこれまでの請求書と違う（今回：$($ac.Now) ／ これまで：$($ac.Before)）"
+                                }
+                                elseif ($ac.Status -eq 'near') { $acctText = "口座番号が1文字だけ違う（文字認識の読み違いかもしれません。念のため請求書を確認）。今回：$($ac.Now) ／ これまで：$($ac.Before)" }
+                                elseif ($ac.Status -eq 'added') { $acctText = "これまでの口座に加えて、初めての口座も載っている（参考）。今回：$($ac.Now) ／ これまで：$($ac.Before)" }
+                                elseif ($ac.Status -eq 'same') { $acctText = "これまでと同じ（$($ac.Now)）。過去の請求書 $($ac.Count) 件と比較" }
+                                else { $acctText = "過去の記録なし（今回：$($ac.Now)）。この業者の過去の請求書が見つからないか、口座を読み取れませんでした" }
+                            }
+                        }
+                    }
+
                     # --- 返信・フラグ ---
                     if ($isAuto) { $replyJudge = '不要(自動メール)' }
                     elseif ($copy -and $copy.Replied) { $replyJudge = '済' }
@@ -1524,7 +1727,7 @@ try {
                         if ($stage -eq '1人目済' -and @($todo | Where-Object { $_ -ne '格納をExplorerで確認（リンクの請求書）' }).Count -eq 0) { $todo += '2人目の確認待ち' }
                     }
                     if ($warn.Count -gt 0) {
-                        if ($bankWord) { $first = '振込先の変更は、メールではなく登録済みの電話番号で取引先に必ず確認' }
+                        if ($bankWord -or $acctChanged) { $first = '振込先の変更は、メールではなく登録済みの電話番号で取引先に必ず確認' }
                         else { $first = '添付を開かずに、差出人へ電話などで確認' }
                         $todo = @($first) + $todo
                     }
@@ -1559,6 +1762,7 @@ try {
                     if ($kinds.Count -gt 0) { $row['種別'] = ($kinds -join '+') } else { $row['種別'] = '危険な添付のみ' }
                     $row['検出根拠']       = ($reasons -join ' / ')
                     $row['注意']           = ($warn -join ' / ')
+                    $row['振込先口座']     = $acctText
                     $row['コピー']         = $copyJudge
                     if ($copy) { $row['コピー先'] = $copy.FolderPath }
                     $row['格納']           = $storeJudge
@@ -1633,7 +1837,7 @@ if ($keep -gt 0) {
 
 # 結果のグループ（並び順・色・説明）
 $Groups = [ordered]@{
-    '要注意'   = @{ Rank = 0; Css = 'g-alert'; Desc = '振込先変更の記載や危険な添付がある。返信・格納・振込の前に、電話などで取引先に確認' }
+    '要注意'   = @{ Rank = 0; Css = 'g-alert'; Desc = '振込先口座がこれまでと違う、振込先変更の記載がある、危険な添付がある。返信・格納・振込の前に、電話などで取引先に確認' }
     '漏れあり' = @{ Rank = 1; Css = 'g-miss';  Desc = '確認済みなのに、コピー・格納・返信・フラグのどれかが足りない' }
     'エラー'   = @{ Rank = 2; Css = 'g-error'; Desc = 'ツールで確認できなかった。メールを直接確認' }
     '請求書か要確認' = @{ Rank = 3; Css = 'g-maybe'; Desc = '本文にだけ「請求書」などがあり、差出人も業者一覧にない。請求書かどうかメールを開いて確認' }
@@ -1779,7 +1983,7 @@ foreach ($r in $sorted) {
         [void]$sb.Append('</div>')
     }
     [void]$sb.Append('<details><summary>詳しく見る</summary><dl>')
-    foreach ($c in @('請求月', '業者一覧', '差出人', '差出人アドレス', '検出根拠', 'コピー先', '格納ファイル', '探したフォルダ', 'コピー元フラグ', '添付ファイル', 'リンク先', '備考', 'Outlookフォルダ')) {
+    foreach ($c in @('請求月', '業者一覧', '振込先口座', '差出人', '差出人アドレス', '検出根拠', 'コピー先', '格納ファイル', '探したフォルダ', 'コピー元フラグ', '添付ファイル', 'リンク先', '備考', 'Outlookフォルダ')) {
         $v = [string]$r.$c
         if ($v) { [void]$sb.Append("<dt>$(ConvertTo-HtmlText $c)</dt><dd>$(ConvertTo-HtmlText $v)</dd>") }
     }
