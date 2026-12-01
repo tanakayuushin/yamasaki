@@ -435,8 +435,14 @@ $mailbox = [string]$Olk.Mailbox
 $copyMailbox = [string]$Olk.CopyMailbox
 if (-not $copyMailbox) { $copyMailbox = $mailbox }
 if ([string]$Olk.CopyMailbox) {
+    # 名前の空白の全角・半角の違いは気にせず、Outlook の左側に出ている名前から探す
     $storeOk = $false
-    try { if ($ns.Folders.Item($copyMailbox)) { $storeOk = $true } } catch { }
+    $want = ConvertTo-MatchText $copyMailbox
+    try {
+        foreach ($top in $ns.Folders) {
+            if ((ConvertTo-MatchText ([string]$top.Name)) -eq $want) { $copyMailbox = [string]$top.Name; $storeOk = $true; break }
+        }
+    } catch { }
     if (-not $storeOk) {
         Write-Host "コピー先の「$copyMailbox」が Outlook に見つかりません。" -ForegroundColor Red
         Write-Host 'Outlook の左側に、その名前のデータファイルが表示されているか確認してください。何も変更せずに終了します。' -ForegroundColor Red
