@@ -16,7 +16,7 @@
   Windows PowerShell 5.1 と、デスクトップ版（従来の）Outlook が必要。
 #>
 [CmdletBinding()]
-param([string]$ConfigPath = '', [switch]$Check)
+param([string]$ConfigPath = '', [switch]$Check, [switch]$Compare)
 
 $ErrorActionPreference = 'Stop'
 
@@ -550,7 +550,8 @@ tr.out td{color:#7a808c}
     [void]$sb.Append('</tr>')
     foreach ($r in $Rows) {
         $cls = 'out'
-        if ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -like '要確認*') { $cls = 'check' } elseif ($r.判定 -eq '手作業で確認' -or $r.判定 -eq 'エラー') { $cls = 'manual' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
+        if ($r.照合 -eq '一致') { $cls = 'do' } elseif ($r.照合 -like 'ツールだけ*') { $cls = 'check' } elseif ($r.照合 -like 'スキップ*') { $cls = 'skip' } elseif ($r.照合) { $cls = 'manual' }
+        elseif ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -like '要確認*') { $cls = 'check' } elseif ($r.判定 -eq '手作業で確認' -or $r.判定 -eq 'エラー') { $cls = 'manual' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
         [void]$sb.Append("<tr class=""$cls"">")
         foreach ($c in $cols) {
             $v = [string]$r.$c
@@ -569,7 +570,7 @@ tr.out td{color:#7a808c}
 function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
-        フォルダ = ''
+        フォルダ = ''; 照合 = ''; 分類項目 = ''
         EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true
     }
 }
@@ -690,6 +691,7 @@ function Get-MailJudgement {
 
     # --- 飛ばすもの ---
     $cats = @(Get-CategoryList ([string]$Mail.Categories))
+    $row.分類項目 = ($cats -join ', ')
     $row.MessageId = Get-MessageId $Mail
     if (-not $CheckMode) {
         if ($markCategory -and $markOriginal -and ($cats -contains $markCategory)) {
@@ -939,6 +941,7 @@ else {
     # =======================================================================
     # 通常：過去のメールを判定し、予定の一覧を見せてから、コピー・格納・分類を行う
     # =======================================================================
+    if (-not $Compare) {
     # コピー先のある場所。CopyMailbox が空なら、調べるメールボックスと同じ。
     # テスト用の Outlook データファイル（このPCだけにあるもの）の名前を入れると、そこへコピーする
     $copyMailbox = [string]$Olk.CopyMailbox
@@ -985,9 +988,13 @@ else {
             New-Item -ItemType Directory -Path $storageRoot -Force | Out-Null
         }
     }
+    }
 
     $months = [int]$Olk.MonthsBack
+    if ($Compare) { $months = [int]$Config.Compare.MonthsBack }
     if ($months -le 0) { $months = 1 }
+    $human = @{}                                                   # 照合用：人が処理したメール（識別番号 → 内容）
+    $allRows = New-Object System.Collections.Generic.List[object]   # 照合用：ツールが判定した全メール
     $since  = (Get-Date).Date.AddMonths(0 - $months)
     $filter = "[ReceivedTime] >= '" + $since.ToString('g') + "'"
 
@@ -1012,6 +1019,28 @@ else {
                     finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
                 }
             }
+        }
+
+        # 照合：人が処理したメール（控えのフォルダ）を、識別番号（Message-ID）ごとに控える
+        if ($Compare) {
+            $checkRoot = Get-OutlookFolderByPath $ns $mailbox ([string]$Config.Check.Folder) $false
+            if (-not $checkRoot) { throw "人が処理したメールのフォルダが見つかりません: $($Config.Check.Folder)" }
+            foreach ($folder in (Get-AllFolders $checkRoot $true)) {
+                try { $its = $folder.Items.Restrict($filter) } catch { $its = $folder.Items }
+                foreach ($ci in $its) {
+                    try {
+                        if ($ci.Class -ne 43) { continue }
+                        $rt = [datetime]$ci.ReceivedTime
+                        if ($rt -lt $since) { continue }
+                        $mid = Get-MessageId $ci
+                        if (-not $human.ContainsKey($mid)) {
+                            $human[$mid] = [pscustomobject]@{ Folder = [string]$folder.Name; Subject = [string]$ci.Subject; Sender = [string]$ci.SenderName; Received = $rt; Categories = [string]$ci.Categories; Found = $false }
+                        }
+                    }
+                    finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
+                }
+            }
+            Write-Host "人が処理したメール（$($since.ToString('yyyy/MM/dd')) 以降に受信）: $($human.Count) 件"
         }
 
         # 調べるメール
@@ -1053,9 +1082,13 @@ else {
                     $count++
                     if (($count % 25) -eq 0) { Write-Progress -Activity 'メールを確認中' -Status "$count 件目" }
 
-                    $row = Get-MailJudgement $mail $received $mailStore $false
+                    $row = Get-MailJudgement $mail $received $mailStore ([bool]$Compare)
                     Clear-RowTemps $row
-                    if ($row.Listed) { $rows.Add($row) } else { $hidden++ }
+                    if ($Compare) {
+                        foreach ($t in @($row.Files)) { if ($t.Temp) { Remove-Item -LiteralPath $t.Temp -Force -ErrorAction SilentlyContinue } }
+                        $allRows.Add($row)
+                    }
+                    elseif ($row.Listed) { $rows.Add($row) } else { $hidden++ }
                 }
                 catch {
                     if (Test-OutlookDisconnected $_) { throw }
@@ -1077,6 +1110,67 @@ else {
     }
     Write-Progress -Activity 'メールを確認中' -Completed
 
+    if ($Compare) {
+        # --- 照合：人が処理したメールと、ツールが拾うメールを、識別番号で1通ずつ突き合わせる ---
+        $out = New-Object System.Collections.Generic.List[object]
+        $picked = @('処理する', '要確認', '要確認（リンク）', '手作業で確認')
+        foreach ($row in $allRows) {
+            $h = $null
+            if ($row.MessageId -and $human.ContainsKey($row.MessageId)) { $h = $human[$row.MessageId]; $h.Found = $true }
+            $isPicked = ($picked -contains [string]$row.判定)
+            if ($h) {
+                $row.フォルダ = $h.Folder
+                if ($isPicked) { $row.照合 = '一致' }
+                elseif ($row.判定 -eq 'スキップ') { $row.照合 = 'スキップ（設定で飛ばすメール）' }
+                else { $row.照合 = '取りこぼし' }
+                # 念のため、件名と受信日時も同じかを確かめる
+                if ([string]$row.件名 -ne [string]$h.Subject -or [string]$row.受信日時 -ne $h.Received.ToString('yyyy/MM/dd HH:mm')) { $row.照合 += '（件名か受信日時が控えと違う）' }
+            }
+            elseif ($isPicked) { $row.照合 = 'ツールだけ（人は未処理）' }
+            else { continue }
+            $out.Add($row)
+        }
+        foreach ($mid in @($human.Keys)) {
+            $h = $human[$mid]
+            if ($h.Found) { continue }
+            $nr = New-Row
+            $nr.照合 = '元のメールが見つからない'
+            $nr.理由 = '調べた範囲に、控えと同じメールがありません（元のメールが削除・移動された可能性）'
+            $nr.受信日時 = $h.Received.ToString('yyyy/MM/dd HH:mm'); $nr.差出人 = $h.Sender; $nr.件名 = $h.Subject; $nr.フォルダ = $h.Folder; $nr.分類項目 = $h.Categories
+            $out.Add($nr)
+        }
+        $corder = @{ '取りこぼし' = 0; '元のメールが見つからない' = 1; 'ツールだけ（人は未処理）' = 2; 'スキップ（設定で飛ばすメール）' = 3; '一致' = 4 }
+        $csorted = @($out | Sort-Object @{ Expression = { $k = ([string]$_.照合 -replace '（件名か受信日時が控えと違う）', ''); if ($corder.ContainsKey($k)) { $corder[$k] } else { 0 } } }, @{ Expression = { $_.受信日時 }; Descending = $true })
+        $nMatch = @($csorted | Where-Object { $_.照合 -like '一致*' }).Count
+        $nMiss  = @($csorted | Where-Object { $_.照合 -like '取りこぼし*' }).Count
+        $nGone  = @($csorted | Where-Object { $_.照合 -like '元のメール*' }).Count
+        $nSkip  = @($csorted | Where-Object { $_.照合 -like 'スキップ*' }).Count
+        $nOnly  = @($csorted | Where-Object { $_.照合 -like 'ツールだけ*' }).Count
+        $nDiff  = @($csorted | Where-Object { $_.照合 -like '*控えと違う*' }).Count
+        $htmlPath = Join-Path $logDir ("照合_$stamp.html")
+        $csvPath  = Join-Path $logDir ("照合_$stamp.csv")
+        $note = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメールで、人が処理したもの $($human.Count) 件と、ツールが拾うものを、メールの識別番号で1通ずつ突き合わせました（何も変更していません）。" +
+                "一致 $nMatch 件／取りこぼし $nMiss 件／元のメールが見つからない $nGone 件／スキップ $nSkip 件／ツールだけ $nOnly 件。"
+        if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '添付ファイル')
+
+        Write-Host ''
+        Write-Host '================ 照合 ================'
+        Write-Host "調べたメール                 : $count 件（$($since.ToString('yyyy/MM/dd')) 以降）"
+        Write-Host "人が処理したメール           : $($human.Count) 件"
+        Write-Host "  一致（ツールも拾う）       : $nMatch 件" -ForegroundColor Green
+        Write-Host "  取りこぼし（ツールは対象外）: $nMiss 件" -ForegroundColor $(if ($nMiss) { 'Red' } else { 'Gray' })
+        Write-Host "  元のメールが見つからない   : $nGone 件" -ForegroundColor $(if ($nGone) { 'Yellow' } else { 'Gray' })
+        if ($nSkip -gt 0) { Write-Host "  スキップ（設定で飛ばす）   : $nSkip 件" }
+        Write-Host "ツールだけが拾ったメール     : $nOnly 件（人はまだ処理していない、または請求書ではない）" -ForegroundColor $(if ($nOnly) { 'Yellow' } else { 'Gray' })
+        if ($nDiff -gt 0) { Write-Host "※ 識別番号は同じだが、件名か受信日時が控えと違うもの: $nDiff 件" -ForegroundColor Yellow }
+        if ($script:OcrCount -gt 0) { Write-Host "（今回、新しく文字認識した添付 : $($script:OcrCount) 件）" }
+        if ($script:OcrMissing) { Write-Host ("※ 文字認識が使えないため、添付の中身は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
+        if ($fatal) { Write-Host "※ $fatal" -ForegroundColor Red }
+        Write-Host "一覧 : $htmlPath"
+        try { Start-Process -FilePath $htmlPath } catch { }
+    }
+    else {
     # --- 予定の一覧 ---
     $htmlPath = Join-Path $logDir ("請求メール処理_$stamp.html")
     $csvPath  = Join-Path $logDir ("請求メール処理_$stamp.csv")
@@ -1187,6 +1281,7 @@ else {
         else {
             Write-Host '何も変更せずに終了しました。'
         }
+    }
     }
 }
 

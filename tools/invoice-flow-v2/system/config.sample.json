@@ -126,6 +126,9 @@
     "Folder": "受信トレイ\\請求書",
     "MonthsBack": 6
   },
+  "Compare": {
+    "MonthsBack": 2
+  },
   "Log": {
     "Folder": "..\\結果"
   }
