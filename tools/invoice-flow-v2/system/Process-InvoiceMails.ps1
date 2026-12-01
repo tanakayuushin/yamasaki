@@ -30,6 +30,9 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 $Flow = $Config.Flow
+# 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
+$RequireTextWord = $true
+if ($null -ne $Flow.RequireKeywordInTextToProcess) { $RequireTextWord = [bool]$Flow.RequireKeywordInTextToProcess }
 # 請求日を読み取れないとき、受信した日がこの日までなら「前の月」の請求書として扱う（0 でこの扱いをやめる。設定になければ 10）
 $FallbackPrevDay = 10
 if ($null -ne $Config.InvoiceDate -and $null -ne $Config.InvoiceDate.FallbackPrevMonthUntilDay) { $FallbackPrevDay = [int]$Config.InvoiceDate.FallbackPrevMonthUntilDay }
@@ -1262,7 +1265,11 @@ function Get-MailJudgement {
         $weak   = @($attObjs | Where-Object { $_.Level -eq 'weak' })
         if ($strong.Count -gt 0) {
             $row.判定 = '処理する'; $row.理由 = "$($strong[0].Why)（$($strong[0].Name)）"
-            if (-not $textHasWeak) { $row.理由 += '。件名・本文に「請求」はなし' }
+            if (-not $textHasWeak) {
+                # 件名・本文に「請求」がないメールは、添付が請求書に見えても自動では処理しない（人が見て判断する）
+                if ($RequireTextWord) { $row.判定 = '要確認'; $row.理由 += '。件名・本文に「請求」がないため、自動では処理しません' }
+                else { $row.理由 += '。件名・本文に「請求」はなし' }
+            }
         }
         elseif ($weak.Count -gt 0) {
             $row.判定 = '要確認'

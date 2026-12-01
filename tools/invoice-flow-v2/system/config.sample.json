@@ -24,6 +24,7 @@
       "請求書"
     ],
     "SkipKeywords": [],
+    "RequireKeywordInTextToProcess": true,
     "MinImageBytes": 30000,
     "MaxPdfPages": 2,
     "MaxAttachmentsToRead": 5,
