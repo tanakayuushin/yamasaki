@@ -30,6 +30,9 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 $Flow = $Config.Flow
+# 請求書サービスのリンクと言えるURLの目印（設定になければ、LinkPatterns から、どのサイトにもある「download」を除いたもの）
+$StrongLinkPatterns = @($Flow.StrongLinkPatterns | Where-Object { $_ })
+if ($StrongLinkPatterns.Count -eq 0) { $StrongLinkPatterns = @($Flow.LinkPatterns | Where-Object { $_ -and ([string]$_) -ne 'download' }) }
 $Sto  = $Config.Storage
 
 $PR_INTERNET_MESSAGE_ID = 'http://schemas.microsoft.com/mapi/proptag/0x1035001F'
@@ -570,8 +573,8 @@ tr.out td{color:#7a808c}
 function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
-        フォルダ = ''; 照合 = ''; 分類項目 = ''
-        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true
+        フォルダ = ''; 照合 = ''; 分類項目 = ''; フラグ = ''
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false
     }
 }
 
@@ -893,6 +896,63 @@ function Get-DocClass {
     return $res
 }
 
+# 自社が発行した請求書らしいか：自社名が載っているが宛名（御中・様）ではなく、ほかの会社が宛名になっている
+function Test-OwnIssued {
+    param([string]$Text)
+    if ($OwnCores.Count -eq 0) { return $false }
+    $t = ConvertTo-MatchText $Text
+    if (-not $t) { return $false }
+    $found = $false
+    foreach ($o in $OwnCores) {
+        $i = $t.IndexOf($o, [StringComparison]::OrdinalIgnoreCase)
+        while ($i -ge 0) {
+            $found = $true
+            $start = $i + $o.Length
+            $after = $t.Substring($start, [Math]::Min(12, $t.Length - $start))
+            if ($after -match '御中|様|殿') { return $false }   # 自社が宛名 ＝ 自社あての請求書
+            $i = $t.IndexOf($o, $i + 1, [StringComparison]::OrdinalIgnoreCase)
+        }
+    }
+    if (-not $found) { return $false }
+    $pat = '(?:(?:' + $CorpForm + ')[^\s、。,:;()]{1,20}?|[^\s、。,:;()]{1,20}?(?:' + $CorpForm + '))(?:御中|様)'
+    foreach ($m in [regex]::Matches($t, $pat)) {
+        $isOwn = $false
+        foreach ($o in $OwnCores) { if ($m.Value.IndexOf($o, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $isOwn = $true } }
+        if (-not $isOwn) { return $true }
+    }
+    return $false
+}
+
+# リンクが請求書を受け取るためのものと言えるか：請求書サービスのURL、またはリンクの近く（前後80文字）に「請求」がある
+function Test-StrongLink {
+    param([string]$Url, [string]$Body, [string]$HtmlBody)
+    if (Test-MatchAny $Url $StrongLinkPatterns) { return $true }
+    $n = [int]$Flow.LinkContextChars
+    $i = ([string]$Body).IndexOf($Url, [StringComparison]::OrdinalIgnoreCase)
+    if ($i -ge 0) {
+        $from = [Math]::Max(0, $i - $n)
+        $ctx = $Body.Substring($from, [Math]::Min($Body.Length - $from, $Url.Length + 2 * $n))
+        return (Test-ContainsAny $ctx $Flow.Keyword1)
+    }
+    $j = ([string]$HtmlBody).IndexOf($Url, [StringComparison]::OrdinalIgnoreCase)
+    if ($j -lt 0) { $Url = $Url.Replace('&', '&amp;'); $j = ([string]$HtmlBody).IndexOf($Url, [StringComparison]::OrdinalIgnoreCase) }
+    if ($j -ge 0) {
+        $from = [Math]::Max(0, $j - 300)
+        $ctx = ($HtmlBody.Substring($from, [Math]::Min($HtmlBody.Length - $from, $Url.Length + 600)) -replace '<[^>]+>', ' ')
+        return (Test-ContainsAny $ctx $Flow.Keyword1)
+    }
+    return $false
+}
+
+function Get-FlagText {
+    param($Mail)
+    $st = 0
+    try { $st = [int]$Mail.FlagStatus } catch { }
+    if ($st -eq 1) { return '完了' }
+    if ($st -eq 2) { return '旗あり' }
+    return 'なし'
+}
+
 # 1通のメールを判定して、一覧の1行を返す。$CheckMode（答え合わせ）のときは、処理済みのしるしでは飛ばさない
 function Get-MailJudgement {
     param($Mail, [datetime]$Received, [string]$MailStore, [bool]$CheckMode)
@@ -914,6 +974,7 @@ function Get-MailJudgement {
     # --- 飛ばすもの ---
     $cats = @(Get-CategoryList ([string]$Mail.Categories))
     $row.分類項目 = ($cats -join ', ')
+    $row.フラグ = Get-FlagText $Mail
     $row.MessageId = Get-MessageId $Mail
     if (-not $CheckMode) {
         if ($markCategory -and $markOriginal -and ($cats -contains $markCategory)) {
@@ -974,14 +1035,17 @@ function Get-MailJudgement {
 
     # --- 中を確認できない ZIP があるメールは、自動では処理しない ---
     if ($zipNotes.Count -gt 0) {
-        $row.判定 = '手作業で確認'; $row.理由 = 'ZIPの中を確認できません：' + ($zipNotes -join '、')
-        if (-not $textHasWeak) { $row.理由 += '（件名・本文に「請求」はなし）' }
+        # 件名・本文・ファイル名に「請求」があるメールだけ「手作業で確認」にする（関係のないパスワード付きZIPは対象外）
+        $related = ($textHasWeak -or (Test-ContainsAny ([string]$row.添付ファイル) $Flow.Keyword1))
+        if ($related) { $row.判定 = '手作業で確認'; $row.理由 = 'ZIPの中を確認できません：' + ($zipNotes -join '、') }
+        else { $row.判定 = '対象外'; $row.理由 = 'ZIPの中を確認できず、件名・本文・ファイル名に「請求」もない：' + ($zipNotes -join '、'); $row.Listed = $CheckMode }
         return $row
     }
 
     # --- 添付の入口：添付の中身で判断 ---
     if ($attObjs.Count -gt 0) {
         $read = 0
+        $ownIssued = $false
         foreach ($a in $attObjs) {
             $text = $null
             if ($read -lt [int]$Flow.MaxAttachmentsToRead -and [double]$a.Size -le [double]$Flow.MaxFileMB * 1MB) {
@@ -991,6 +1055,8 @@ function Get-MailJudgement {
             $c = Get-DocClass ([string]$text) $a.Name
             $a.Level = $c.Level; $a.Why = $c.Why
             if ($text) {
+                # 自社が出した請求書（控えなど）は、自動では処理せず確認に回す
+                if ($a.Level -eq 'strong' -and (Test-OwnIssued $text)) { $a.Level = 'weak'; $a.Why = '自社が発行した請求書の可能性（宛名が自社ではなく、ほかの会社）'; $ownIssued = $true }
                 try { $a.Date = Find-InvoiceDate $text $Received } catch { }
                 try { $a.Company = Find-IssuerCompany $text } catch { }
             }
@@ -1003,7 +1069,11 @@ function Get-MailJudgement {
             $row.判定 = '処理する'; $row.理由 = "$($strong[0].Why)（$($strong[0].Name)）"
             if (-not $textHasWeak) { $row.理由 += '。件名・本文に「請求」はなし' }
         }
-        elseif ($weak.Count -gt 0) { $row.判定 = '要確認'; $row.理由 = "$($weak[0].Why)（$($weak[0].Name)）。請求書かどうか確認してください" }
+        elseif ($weak.Count -gt 0) {
+            $row.判定 = '要確認'
+            if ($ownIssued) { $row.理由 = "$($weak[0].Why)（$($weak[0].Name)）。受け取った請求書かどうか確認してください" }
+            else { $row.理由 = "$($weak[0].Why)（$($weak[0].Name)）。請求書かどうか確認してください" }
+        }
         elseif ($textHasStrong) {
             $row.判定 = '要確認'
             if ($script:OcrMissing) { $row.理由 = '件名・本文に「請求書」とあるが、文字認識が使えず添付を確認できない' }
@@ -1018,7 +1088,14 @@ function Get-MailJudgement {
         if ($links.Count -gt 0) {
             $hosts = @($links | ForEach-Object { try { ([Uri]$_).Host.ToLower() -replace '\.', '[.]' } catch { } } | Where-Object { $_ } | Select-Object -Unique -First 5)
             $row.判定 = '要確認（リンク）'
-            $row.理由 = '件名・本文に「請求」と、請求書を受け取るリンクらしきものがある（リンク先：' + ($hosts -join '、') + '）'
+            $strongLinks = @($links | Where-Object { Test-StrongLink $_ $body $htmlBody })
+            if ($strongLinks.Count -gt 0) {
+                $hosts = @($strongLinks | ForEach-Object { try { ([Uri]$_).Host.ToLower() -replace '\.', '[.]' } catch { } } | Where-Object { $_ } | Select-Object -Unique -First 5)
+                $row.理由 = '請求書を受け取るリンクがある（リンクの近くに「請求」、または請求書サービスのリンク）（リンク先：' + ($hosts -join '、') + '）'
+            } else {
+                $row.理由 = '件名・本文に「請求」があり、リンクもあるが、請求書用のリンクかは不明（リンク先：' + ($hosts -join '、') + '）'
+                $row.LinkWeak = $true
+            }
         } else {
             $row.判定 = '対象外'; $row.Listed = $CheckMode
             if ($attObjs.Count -eq 0) { $row.理由 = '添付（PDF・画像・ZIP）がなく、請求書のリンクも見当たらない' }
@@ -1341,7 +1418,7 @@ else {
         foreach ($row in $allRows) {
             $h = $null
             if ($row.MessageId -and $human.ContainsKey($row.MessageId)) { $h = $human[$row.MessageId]; $h.Found = $true }
-            $isPicked = ($picked -contains [string]$row.判定)
+            $isPicked = (($picked -contains [string]$row.判定) -and $row.Listed)
             if ($h) {
                 $row.フォルダ = $h.Folder
                 if ($isPicked) { $row.照合 = '一致' }
@@ -1376,7 +1453,7 @@ else {
         $note = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメールで、人が処理したもの $($human.Count) 件と、ツールが拾うものを、メールの識別番号で1通ずつ突き合わせました（何も変更していません）。" +
                 "一致 $nMatch 件／取りこぼし $nMiss 件／元のメールが見つからない $nGone 件／スキップ $nSkip 件／ツールだけ $nOnly 件。"
         if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '添付ファイル')
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', 'フラグ', '添付ファイル')
 
         Write-Host ''
         Write-Host '================ 照合 ================'
@@ -1396,6 +1473,8 @@ else {
             Write-Host '---- 「ツールだけ」の内訳 ----'
             Write-Host '判定ごと:'
             foreach ($g in ($only | Group-Object 判定 | Sort-Object Count -Descending)) { Write-Host ("  {0} : {1} 件" -f $g.Name, $g.Count); $breakdown += "$($g.Name) $($g.Count) 件／" }
+            $ol = @($only | Where-Object { $_.判定 -eq '要確認（リンク）' })
+            if ($ol.Count -gt 0) { Write-Host ("  要確認（リンク）のうち、請求書用かは不明のリンク : {0} 件" -f @($ol | Where-Object { $_.LinkWeak }).Count) }
             Write-Host '受信した月ごと（判定別）:'
             foreach ($g in ($only | Group-Object { ([string]$_.受信日時).Substring(0, 7) } | Sort-Object Name)) {
                 $parts = @($g.Group | Group-Object 判定 | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
@@ -1410,7 +1489,29 @@ else {
             Write-Host "  「$($skipCats -join '・')」あり : $cSkip 件（人が対象外と判断したメール）"
             Write-Host "  そのほかの分類項目あり : $cOther 件（確認者の名前など）"
             Write-Host '理由の多いもの（上位8つ）:'
-            foreach ($g in ($only | Group-Object { ([string]$_.理由) -replace '（[^（）]*）', '' -replace 'リンク先：.*$', '' } | Sort-Object Count -Descending | Select-Object -First 8)) { Write-Host ("  {0} 件 : {1}" -f $g.Count, $g.Name) }
+            foreach ($g in ($only | Group-Object { ((([string]$_.理由) -replace 'ZIPの中を確認できません：.*$', 'ZIPの中を確認できません') -replace '（リンク先：.*$', '') -replace '（[^（）]*\.[A-Za-z]{2,5}[^（）]*）', '' } | Sort-Object Count -Descending | Select-Object -First 8)) { Write-Host ("  {0} 件 : {1}" -f $g.Count, $g.Name) }
+            Write-Host '元のメールのフラグごと（対応ルールでは、処理したらコピー元を「完了」にする）:'
+            foreach ($g in ($only | Group-Object フラグ | Sort-Object Count -Descending)) {
+                $parts = @($g.Group | Group-Object 判定 | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
+                Write-Host ("  フラグ {0} : {1} 件（{2}）" -f $g.Name, $g.Count, ($parts -join '、'))
+            }
+        }
+        # 「一致」（人が処理し、ツールも拾う）の内訳
+        $matched = @($csorted | Where-Object { $_.照合 -like '一致*' })
+        if ($matched.Count -gt 0) {
+            Write-Host ''
+            Write-Host '---- 「一致」の内訳 ----'
+            foreach ($g in ($matched | Group-Object 判定 | Sort-Object Count -Descending)) { Write-Host ("  {0} : {1} 件" -f $g.Name, $g.Count) }
+            $ml = @($matched | Where-Object { $_.判定 -eq '要確認（リンク）' })
+            if ($ml.Count -gt 0) { Write-Host ("  要確認（リンク）のうち、請求書用かは不明のリンク : {0} 件" -f @($ml | Where-Object { $_.LinkWeak }).Count) }
+            Write-Host '元のメールのフラグごと:'
+            foreach ($g in ($matched | Group-Object フラグ | Sort-Object Count -Descending)) { Write-Host ("  フラグ {0} : {1} 件" -f $g.Name, $g.Count) }
+        }
+        $missed = @($csorted | Where-Object { $_.照合 -like '取りこぼし*' })
+        if ($missed.Count -gt 0) {
+            Write-Host ''
+            Write-Host '---- 「取りこぼし」の理由 ----'
+            foreach ($g in ($missed | Group-Object { ((([string]$_.理由) -replace 'ZIPの中を確認できません：.*$', 'ZIPの中を確認できません') -replace '（リンク先：.*$', '') } | Sort-Object Count -Descending)) { Write-Host ("  {0} 件 : {1}" -f $g.Count, $g.Name) }
         }
         if ($script:OcrCount -gt 0) { Write-Host "（今回、新しく文字認識した添付 : $($script:OcrCount) 件）" }
         if ($script:OcrMissing) { Write-Host ("※ 文字認識が使えないため、添付の中身は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
