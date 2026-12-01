@@ -1241,7 +1241,7 @@ function Test-OutlookDisconnected {
 # 一覧の列
 # ---------------------------------------------------------------------------
 $Columns = @('結果', 'やること', '受信日時', '請求月', '取引先', '業者一覧', '件名', '差出人', '差出人アドレス', '対応段階', '確認者', '不備', '特定案件',
-             '種別', '検出根拠', '注意', '振込先口座', 'コピー', 'コピー先', '格納', '格納ファイル', '探したフォルダ', '返信',
+             '種別', '検出根拠', '確認する点', '振込先口座', 'コピー', 'コピー先', '格納', '格納ファイル', '探したフォルダ', '返信',
              'コピー先フラグ', 'コピー元フラグ', '添付ファイル', 'リンク先', '備考', 'Outlookフォルダ', 'EntryID', 'StoreID')
 function New-Row {
     $r = [ordered]@{}
@@ -1705,7 +1705,7 @@ try {
                                 $ac = Test-AccountChange $cur $nameKeys $received $skip
                                 if ($ac.Status -eq 'changed') {
                                     $acctChanged = $true
-                                    $acctText = "要注意：これまでの請求書と違う口座（今回：$($ac.Now) ／ これまで：$($ac.Before)）。過去の請求書 $($ac.Count) 件と比較（$($ac.How)で照合）"
+                                    $acctText = "確認が必要：これまでの請求書と違う口座（今回：$($ac.Now) ／ これまで：$($ac.Before)）。過去の請求書 $($ac.Count) 件と比較（$($ac.How)で照合）"
                                     $warn += "振込先口座がこれまでの請求書と違う（今回：$($ac.Now) ／ これまで：$($ac.Before)）"
                                 }
                                 elseif ($ac.Status -eq 'near') { $acctText = "口座番号が1文字だけ違う（文字認識の読み違いかもしれません。念のため請求書を確認）。今回：$($ac.Now) ／ これまで：$($ac.Before)" }
@@ -1741,7 +1741,7 @@ try {
                     }
 
                     if ($isExcluded) { $result = '対象外'; $todo = @() }
-                    elseif ($warn.Count -gt 0) { $result = '要注意' }
+                    elseif ($warn.Count -gt 0) { $result = '確認が必要' }
                     elseif ($isWeak -and $stage -eq '未対応') {
                         $result = '請求書か要確認'
                         $todo = @('メールを開いて請求書か確認（請求書でなければ分類項目「対象外」を付ける）')
@@ -1769,7 +1769,7 @@ try {
                     if ($links.Count -gt 0) { $kinds += 'リンク' }
                     if ($kinds.Count -gt 0) { $row['種別'] = ($kinds -join '+') } else { $row['種別'] = '危険な添付のみ' }
                     $row['検出根拠']       = ($reasons -join ' / ')
-                    $row['注意']           = ($warn -join ' / ')
+                    $row['確認する点']           = ($warn -join ' / ')
                     $row['振込先口座']     = $acctText
                     $row['コピー']         = $copyJudge
                     if ($copy) { $row['コピー先'] = $copy.FolderPath }
@@ -1845,7 +1845,7 @@ if ($keep -gt 0) {
 
 # 結果のグループ（並び順・色・説明）
 $Groups = [ordered]@{
-    '要注意'   = @{ Rank = 0; Css = 'g-alert'; Desc = '振込先口座がこれまでと違う、請求書の日付が受信日と大きく離れている、振込先変更の記載がある、危険な添付がある' }
+    '確認が必要' = @{ Rank = 0; Css = 'g-alert'; Desc = '振込先口座がこれまでと違う、請求書の日付が受信日と大きく離れている、振込先変更の記載がある、危険な添付がある' }
     '漏れあり' = @{ Rank = 1; Css = 'g-miss';  Desc = '確認済みなのに、コピー・格納・返信・フラグのどれかが足りない' }
     'エラー'   = @{ Rank = 2; Css = 'g-error'; Desc = 'ツールで確認できなかった。メールを直接確認' }
     '請求書か要確認' = @{ Rank = 3; Css = 'g-maybe'; Desc = '本文にだけ「請求書」などがあり、差出人も業者一覧にない。請求書かどうかメールを開いて確認' }
@@ -1878,7 +1878,7 @@ function New-Chip {
 $counts = @{}
 foreach ($g in $Groups.Keys) { $counts[$g] = 0 }
 foreach ($r in $sorted) { if ($counts.ContainsKey([string]$r.結果)) { $counts[[string]$r.結果]++ } }
-$todoCount = $counts['要注意'] + $counts['漏れあり'] + $counts['エラー'] + $counts['請求書か要確認'] + $counts['対応待ち']
+$todoCount = $counts['確認が必要'] + $counts['漏れあり'] + $counts['エラー'] + $counts['請求書か要確認'] + $counts['対応待ち']
 # 保管が未のもの：確認の段階に関係なく、請求書のファイルが格納されていない（済・不備以外）もの
 function Test-StoreMissing {
     param($Row)
@@ -1947,7 +1947,7 @@ $period = "$scopeText の直近 $DaysBack 日（$($since.ToString('yyyy/MM/dd'))
 if ($script:VendorListNote) { [void]$sb.Append("<div class=""notice"">$(ConvertTo-HtmlText $script:VendorListNote)</div>") }
 if ($fatal) { [void]$sb.Append("<div class=""notice""><b>途中で止まりました。</b>$(ConvertTo-HtmlText $fatal) この結果は、止まるまでに確認できた $mailCount 件分です。Outlook を開いたまま、もう一度実行してください。</div>") }
 if ($script:OcrSkipped -gt 0) { [void]$sb.Append("<div class=""notice"">文字認識を使えなかったため、添付 $($script:OcrSkipped) 件（PDF・画像）の中身を確認できませんでした（$(ConvertTo-HtmlText $script:OcrNote)）。</div>") }
-if ($counts['要注意'] -gt 0) { [void]$sb.Append("<div class=""notice""><b>要注意のメールが $($counts['要注意']) 件あります。</b></div>") }
+if ($counts['確認が必要'] -gt 0) { [void]$sb.Append("<div class=""notice""><b>確認が必要なメールが $($counts['確認が必要']) 件あります。</b></div>") }
 
 [void]$sb.Append('<div class="cards">')
 [void]$sb.Append("<button class=""card g-wait"" data-filter=""todo""><span class=""n"">$todoCount</span><span class=""l"">対応が必要なもの</span><span class=""d"">OK・対象外以外のすべて</span></button>")
@@ -1981,7 +1981,7 @@ foreach ($r in $sorted) {
     }
     [void]$sb.Append("</div><h3>$(ConvertTo-HtmlText $r.取引先)</h3><p class=""subject"">$(ConvertTo-HtmlText $r.件名)$openLink</p>")
     if ($r.やること) { [void]$sb.Append("<p class=""todo"">やること：$(ConvertTo-HtmlText $r.やること)</p>") }
-    if ($r.注意) { [void]$sb.Append("<p class=""caution"">注意：$(ConvertTo-HtmlText $r.注意)</p>") }
+    if ($r.確認する点) { [void]$sb.Append("<p class=""caution"">確認する点：$(ConvertTo-HtmlText $r.確認する点)</p>") }
     if ($g -ne '対象外' -and $g -ne 'エラー') {
         [void]$sb.Append('<div class="chips">')
         [void]$sb.Append((New-Chip 'コピー' $r.コピー (Get-ChipState 'copy' $r.コピー $r.対応段階)))
@@ -2008,7 +2008,7 @@ foreach ($g in $Groups.Keys) { [void]$sb.Append("<tr><td class=""$($Groups[$g].C
   var items=[].slice.call(document.querySelectorAll('.item'));
   var btns=[].slice.call(document.querySelectorAll('[data-filter]'));
   var q=document.getElementById('q'), cur='todo';
-  var todo=['要注意','漏れあり','エラー','請求書か要確認','対応待ち'];
+  var todo=['確認が必要','漏れあり','エラー','請求書か要確認','対応待ち'];
   function apply(){
     var t=q.value.trim().toLowerCase(), n=0;
     items.forEach(function(it){
@@ -2038,7 +2038,7 @@ Write-Host ('請求書メール   : {0} 件' -f $sorted.Count)
 foreach ($g in $Groups.Keys) {
     if ($counts[$g] -eq 0) { continue }
     $color = 'Gray'
-    if ($g -eq '要注意') { $color = 'Red' } elseif ($g -eq '漏れあり' -or $g -eq '請求書か要確認') { $color = 'Yellow' } elseif ($g -eq 'エラー') { $color = 'Magenta' } elseif ($g -eq 'OK') { $color = 'Green' }
+    if ($g -eq '確認が必要') { $color = 'Red' } elseif ($g -eq '漏れあり' -or $g -eq '請求書か要確認') { $color = 'Yellow' } elseif ($g -eq 'エラー') { $color = 'Magenta' } elseif ($g -eq 'OK') { $color = 'Green' }
     Write-Host ('  {0} : {1} 件' -f $g, $counts[$g]) -ForegroundColor $color
 }
 if ((Get-VendorList).Count -gt 0) { Write-Host ('  （一覧にない業者 : {0} 件）' -f $notListedCount) -ForegroundColor $(if ($notListedCount) { 'Yellow' } else { 'Gray' }) }
