@@ -236,6 +236,31 @@ function Find-InvoiceDate {
     return $null
 }
 
+# 請求日を読み取れなかった理由（照合のときの調査用。日付の値そのものは出さない）
+function Get-DateMissReason {
+    param([string]$Text, [datetime]$Received)
+    $t = ConvertTo-MatchText $Text
+    if ($t.Length -lt 20) { return '添付の文字をほとんど読み取れていない' }
+    $excludes = @($Config.InvoiceDate.ExcludeLabels | ForEach-Object { ConvertTo-MatchText $_ } | Where-Object { $_ })
+    $full = 0; $excluded = 0
+    foreach ($p in $DatePatterns) {
+        foreach ($m in [regex]::Matches($t, $p)) {
+            $full++
+            $from = [Math]::Max(0, $m.Index - 12)
+            if (Test-ContainsAny ($t.Substring($from, $m.Index - $from)) $excludes) { $excluded++ }
+        }
+    }
+    if ($full -gt 0) {
+        if ($excluded -eq $full) { return '年月日はあるが、支払期限などの見出しの後の日付だけ' }
+        return '年月日はあるが、見出しがなく受信日から離れている（または、ありえない日付）'
+    }
+    if ($t -match '(20\d{2}|令和(\d{1,2}|元)|(?<![A-Za-z\d])R\d{1,2})年?[/.\-]?\d{1,2}月') { return '年と月だけで、日がない（「○年○月分」など）' }
+    if ($t -match '(?<![\d/.\-])\d{2}[/.\-]\d{1,2}[/.\-]\d{1,2}(?!\d)') { return '年が2けたの日付（26/10/31 のような形）' }
+    if ($t -match '\d{1,2}月\d{1,2}日') { return '年のない日付だけ（○月○日）' }
+    if ($t -match '\d{1,2}月(分|度)') { return '月だけ（「○月分」「○月度」）' }
+    return '日付らしい文字が見当たらない'
+}
+
 function Get-MapiProp {
     param($Item, [string]$Prop)
     try { return $Item.PropertyAccessor.GetProperty($Prop) } catch { return $null }
@@ -574,7 +599,7 @@ function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
         フォルダ = ''; 照合 = ''; 分類項目 = ''; フラグ = ''
-        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''
     }
 }
 
@@ -1018,7 +1043,7 @@ function Get-MailJudgement {
             else { continue }
             $tmp = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '_' + (Get-SafeFileName $name))
             $att.SaveAsFile($tmp)
-            $attObjs += [pscustomobject]@{ Att = $null; Name = $name; Kind = $kind; Temp = $tmp; Size = [double]$att.Size; From = ''; HasWord = $false; Date = $null; Company = ''; Level = 'none'; Why = '' }
+            $attObjs += [pscustomobject]@{ Att = $null; Name = $name; Kind = $kind; Temp = $tmp; Size = [double]$att.Size; From = ''; HasWord = $false; Date = $null; Company = ''; Level = 'none'; Why = ''; DateMiss = '' }
         }
         finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($att) } catch { } }
     }
@@ -1060,6 +1085,7 @@ function Get-MailJudgement {
                 # 自社が出した請求書（控えなど）は、自動では処理せず確認に回す
                 if ($a.Level -eq 'strong' -and (Test-OwnIssued $text)) { $a.Level = 'weak'; $a.Why = '自社が発行した請求書の可能性（宛名が自社ではなく、ほかの会社）'; $ownIssued = $true }
                 try { $a.Date = Find-InvoiceDate $text $Received } catch { }
+                if ($CheckMode -and -not $a.Date) { try { $a.DateMiss = Get-DateMissReason $text $Received } catch { } }
                 try { $a.Company = Find-IssuerCompany $text } catch { }
             }
             # 業者一覧にある会社なら、一覧の表記にそろえる（読み取れない添付は、差出人が一覧にあればその会社名）
@@ -1111,7 +1137,11 @@ function Get-MailJudgement {
         $dated = @($attObjs | Where-Object { $_.Level -eq 'strong' -and $_.Date }) | Select-Object -First 1
         if (-not $dated) { $dated = @($attObjs | Where-Object { $_.Date }) | Select-Object -First 1 }
         if ($dated) { $invDate = [datetime]$dated.Date; $row.請求日 = $invDate.ToString('yyyy/MM/dd') }
-        else { $invDate = $Received; $row.請求日 = '読み取れず（受信した月で処理）' }
+        else {
+            $invDate = $Received; $row.請求日 = '読み取れず（受信した月で処理）'
+            $dm = @($attObjs | Where-Object { $_.Level -eq 'strong' }) | Select-Object -First 1
+            if ($dm) { if ($dm.DateMiss) { $row.DateMiss = [string]$dm.DateMiss } else { $row.DateMiss = '添付の文字をほとんど読み取れていない' } }
+        }
         $row.CopyFolderName = ([string]$Olk.CopyFolderName).Replace('{M}', [string]$invDate.Month).Replace('{MM}', $invDate.ToString('MM')).Replace('{yyyy}', $invDate.ToString('yyyy'))
         $yearName  = ([string]$Sto.YearFolder).Replace('{yyyy}', $invDate.ToString('yyyy'))
         $monthName = ([string]$Sto.MonthFolder).Replace('{M}', [string]$invDate.Month).Replace('{MM}', $invDate.ToString('MM'))
@@ -1563,6 +1593,13 @@ else {
         Write-Host ''
         Write-Host '---- 参考：調べた全メールのフラグ ----'
         foreach ($g in ($allRows | Group-Object フラグ | Sort-Object Count -Descending)) { Write-Host ("  フラグ {0} : {1} 件" -f $(if ($g.Name) { $g.Name } else { '不明' }), $g.Count) }
+        # 請求日を読み取れなかった理由（「処理する」のメール。人が処理したものも、ツールだけのものも合わせて）
+        $nodate = @($csorted | Where-Object { $_.判定 -eq '処理する' -and $_.DateMiss })
+        if ($nodate.Count -gt 0) {
+            Write-Host ''
+            Write-Host '---- 請求日を読み取れなかった理由（「処理する」のメール） ----'
+            foreach ($g in ($nodate | Group-Object DateMiss | Sort-Object Count -Descending)) { Write-Host ("  {0} 件 : {1}" -f $g.Count, $g.Name) }
+        }
         # 「一致」（人が処理し、ツールも拾う）の内訳
         $matched = @($csorted | Where-Object { $_.照合 -like '一致*' })
         if ($matched.Count -gt 0) {
