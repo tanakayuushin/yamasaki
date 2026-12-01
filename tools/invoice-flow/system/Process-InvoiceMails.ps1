@@ -146,6 +146,12 @@ function Read-OcrStream {
             [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
     try {
         $res = Wait-WinRt ($script:OcrEngine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+        # 行ごとに改行で区切って返す（会社名の読み取りに行の区切りが要るため）。取れなければ従来どおり全体の文字列
+        try {
+            $lines = @()
+            foreach ($ln in $res.Lines) { $lines += (Convert-OcrLine $ln) }
+            if ($lines.Count -gt 0) { return ($lines -join "`n") }
+        } catch { }
         return [string]$res.Text
     } finally { $bmp.Dispose() }
 }
@@ -421,11 +427,97 @@ function Expand-ZipAttachment {
                 } finally { $fs.Dispose(); $zin.Dispose() }
                 if (-not $ok) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue; continue }
                 $n++
-                $res.Files += [pscustomobject]@{ Att = $null; Name = $inner; Kind = $kind; Temp = $out; Size = [double]$total; From = $ZipName; HasWord = $false; Date = $null }
+                $res.Files += [pscustomobject]@{ Att = $null; Name = $inner; Kind = $kind; Temp = $out; Size = [double]$total; From = $ZipName; HasWord = $false; Date = $null; Company = '' }
             }
         } finally { $zip.Dispose() }
     } catch { $res.Error = [string]$_.Exception.Message }
     return $res
+}
+
+# 文字認識の1行 → 文字列。単語の間が大きく空いているところだけ空白を入れる（日本語は1文字ずつ区切られるため）
+function Convert-OcrLine {
+    param($Line)
+    try {
+        $words = @($Line.Words | Sort-Object { $_.BoundingRect.X })
+        $sb = New-Object System.Text.StringBuilder
+        $prev = $null
+        foreach ($w in $words) {
+            if ($prev) {
+                $gap = $w.BoundingRect.X - ($prev.BoundingRect.X + $prev.BoundingRect.Width)
+                $h = [Math]::Max($prev.BoundingRect.Height, $w.BoundingRect.Height)
+                if ($gap -gt ($h * 1.5)) { [void]$sb.Append(' ') }
+            }
+            [void]$sb.Append($w.Text)
+            $prev = $w
+        }
+        return $sb.ToString()
+    } catch {
+        return (([string]$Line.Text) -replace '\s+', '')
+    }
+}
+
+# --- 請求書の発行元の会社名を読み取る ---
+$CorpForm = '株式会社|有限会社|合同会社|合資会社|合名会社|一般社団法人|一般財団法人|公益社団法人|公益財団法人|社会福祉法人|医療法人(?:社団|財団)?|特定非営利活動法人|NPO法人|\(株\)|\(有\)|\(合\)'
+$Prefectures = '北海道|青森県|岩手県|宮城県|秋田県|山形県|福島県|茨城県|栃木県|群馬県|埼玉県|千葉県|東京都|神奈川県|新潟県|富山県|石川県|福井県|山梨県|長野県|岐阜県|静岡県|愛知県|三重県|滋賀県|京都府|大阪府|兵庫県|奈良県|和歌山県|鳥取県|島根県|岡山県|広島県|山口県|徳島県|香川県|愛媛県|高知県|福岡県|佐賀県|長崎県|熊本県|大分県|宮崎県|鹿児島県|沖縄県'
+$NameStop  = '御中|様|殿|〒|TEL|Tel|tel|FAX|Fax|電話|代表|登録番号|T\d{13}|住所|担当|' + $Prefectures + '|\s|$'
+$NameChars = '[^\s、。,:;()\[\]「」『』【】<>]'
+$RePrefixCorp = '(?<!' + $NameChars + ')(?:' + $CorpForm + ')\s?(?!' + $NameStop + ')' + $NameChars + '{1,20}?(?=' + $NameStop + ')'
+$ReSuffixCorp = $NameChars + '{1,20}?\s?(?:' + $CorpForm + ')'
+$LeadingLabels = '^(?:請求元|発行元|発行者|会社名|社名|貴社名|取引先|宛先|請求先|受注者|発注者|売主|買主|商号|名称)'
+
+# 「株式会社〇〇」→「〇〇」
+function Get-CompanyCore {
+    param([string]$Name)
+    $c = (([string]$Name) -replace $CorpForm, '') -replace '\s', ''
+    if ($c.Length -lt 2) { return '' }
+    return $c
+}
+# 自社の名前（宛名に書かれているので、発行元と間違えないように除く）
+$OwnCores = @($Config.OwnCompanyNames | Where-Object { $_ } | ForEach-Object { Get-CompanyCore (ConvertTo-MatchText ([string]$_)) } | Where-Object { $_ })
+function Test-OwnCompany {
+    param([string]$Name)
+    $c = Get-CompanyCore (ConvertTo-MatchText $Name)
+    if (-not $c) { return $false }
+    foreach ($o in $OwnCores) { if ($c.Contains($o) -or $o.Contains($c)) { return $true } }
+    return $false
+}
+# 発行元＝「株式会社〇〇」「〇〇(株)」などのうち、宛名（御中・様）と自社を除き、住所・電話・登録番号の近くにあるもの
+function Find-IssuerCompany {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $lines = @($Text -split "`n" | ForEach-Object { ((([string]$_).Normalize([Text.NormalizationForm]::FormKC)) -replace '\s+', ' ').Trim() })
+    $cands = @()
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = [string]$lines[$i]
+        if (-not $line) { continue }
+        $ms = @([regex]::Matches($line, $RePrefixCorp)) + @([regex]::Matches($line, $ReSuffixCorp))
+        foreach ($m in $ms) {
+            $name = (($m.Value -replace '\s', '') -replace $LeadingLabels, '')
+            if (-not (Get-CompanyCore $name)) { continue }
+            if (Test-OwnCompany $name) { continue }
+            $after = $line.Substring($m.Index + $m.Length)
+            $isAddr = ($after -match '^\s?(御中|様|殿)')
+            $last = [Math]::Min($lines.Count - 1, $i + 4)
+            $block = ((@($lines[$i..$last]) | ForEach-Object { ([string]$_) -replace '\s', '' }) -join ' ')
+            $score = 0
+            if ($block -match '〒|TEL|電話|FAX|登録番号|T\d{13}|代表取締役') { $score += 3 }
+            if ($isAddr) { $score -= 5 }
+            $cands += [pscustomobject]@{ Name = $name; Line = $i; Score = $score; Addr = $isAddr }
+        }
+    }
+    if ($cands.Count -eq 0) { return '' }
+    $pick = @($cands | Sort-Object @{ Expression = { $_.Score }; Descending = $true }, Line) | Select-Object -First 1
+    if ($pick.Addr) { return '' }
+    return [string]$pick.Name
+}
+# 格納するときのファイル名：会社名がファイル名に入っていなければ、先頭に「会社名_」を付ける
+function Get-SaveName {
+    param([string]$FileName, [string]$Company)
+    if (-not $Company) { return $FileName }
+    $core = Get-CompanyCore (ConvertTo-MatchText $Company)
+    if (-not $core) { return $FileName }
+    if ((ConvertTo-MatchText $FileName).IndexOf($core, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $FileName }
+    return (Get-SafeFileName ($Company + '_' + $FileName))
 }
 
 function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEncode([string]$s) }
@@ -433,7 +525,7 @@ function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEnco
 # 一覧を HTML と CSV に書き出す
 function Write-Report {
     param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note)
-    $cols = @('判定', '理由', '受信日時', '差出人', '件名', '請求日', 'コピー先', '格納先', '添付ファイル', '結果')
+    $cols = @('判定', '理由', '受信日時', '差出人', '件名', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果')
     $Rows | Select-Object $cols | Export-Csv -LiteralPath $CsvPath -NoTypeInformation -Encoding UTF8
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append(@'
@@ -477,7 +569,7 @@ tr.out td{color:#7a808c}
 
 function New-Row {
     return [pscustomobject][ordered]@{
-        判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 結果 = ''
+        判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
         EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false
     }
 }
@@ -657,7 +749,7 @@ try {
                         continue
                     }
                     else { continue }
-                    $attObjs += [pscustomobject]@{ Att = $att; Name = $name; Kind = $kind; Temp = ''; Size = [double]$att.Size; From = ''; HasWord = $false; Date = $null }
+                    $attObjs += [pscustomobject]@{ Att = $att; Name = $name; Kind = $kind; Temp = ''; Size = [double]$att.Size; From = ''; HasWord = $false; Date = $null; Company = '' }
                 }
                 $row.添付ファイル = (@(@($attObjs | ForEach-Object { if ($_.From) { "$($_.Name)（$($_.From) の中）" } else { $_.Name } }) + $zipNotes) -join ' / ')
                 if ($attObjs.Count -eq 0 -and $zipNotes.Count -eq 0) {
@@ -714,6 +806,7 @@ try {
                         $text = Get-OcrText $tmp $a.Kind
                         $a.HasWord = Test-ContainsAny (ConvertTo-MatchText $text) $key2
                         $a.Date = Find-InvoiceDate $text $received
+                        $a.Company = Find-IssuerCompany $text
                     } catch { }
                 }
                 $attHas = @($attObjs | Where-Object { $_.HasWord }).Count -gt 0
@@ -734,7 +827,19 @@ try {
                 $monthName = ([string]$Sto.MonthFolder).Replace('{M}', [string]$invDate.Month).Replace('{MM}', $invDate.ToString('MM'))
                 $row.DestDir = Join-Path (Join-Path $storageRoot $yearName) $monthName
                 $row.CopyExists = $copied.ContainsKey($row.MessageId)
-                $row.Files = @($attObjs | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Temp = $_.Temp } })
+                # 格納するファイル名：ファイル名に会社名がなければ、請求書から読み取った会社名を付ける
+                #   会社名は、その添付から読み取ったもの。読み取れなければ、同じメールの請求書から読み取ったもの
+                $mailCompany = ''
+                $mc = @($attObjs | Where-Object { $_.HasWord -and $_.Company }) | Select-Object -First 1
+                if (-not $mc) { $mc = @($attObjs | Where-Object { $_.Company }) | Select-Object -First 1 }
+                if ($mc) { $mailCompany = [string]$mc.Company }
+                $row.Files = @($attObjs | ForEach-Object {
+                    $comp = [string]$_.Company
+                    if (-not $comp) { $comp = $mailCompany }
+                    [pscustomobject]@{ Name = (Get-SaveName $_.Name $comp); Temp = $_.Temp }
+                })
+                $row.格納するファイル名 = (@($row.Files | ForEach-Object { $_.Name }) -join ' / ')
+                if (-not $mailCompany) { $row.格納するファイル名 += '（会社名を読み取れず、元の名前のまま）' }
 
                 $row.コピー先 = $copyLabel + '\' + $row.CopyFolderName
                 if ($row.CopyExists) { $row.コピー先 += '（コピー済み）' }
