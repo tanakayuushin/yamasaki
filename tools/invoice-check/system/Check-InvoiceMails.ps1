@@ -1726,11 +1726,6 @@ try {
                         }
                         if ($stage -eq '1人目済' -and @($todo | Where-Object { $_ -ne '格納をExplorerで確認（リンクの請求書）' }).Count -eq 0) { $todo += '2人目の確認待ち' }
                     }
-                    if ($warn.Count -gt 0) {
-                        if ($bankWord -or $acctChanged) { $first = '振込先の変更は、メールではなく登録済みの電話番号で取引先に必ず確認' }
-                        else { $first = '添付を開かずに、差出人へ電話などで確認' }
-                        $todo = @($first) + $todo
-                    }
 
                     if ($isExcluded) { $result = '対象外'; $todo = @() }
                     elseif ($warn.Count -gt 0) { $result = '要注意' }
@@ -1837,7 +1832,7 @@ if ($keep -gt 0) {
 
 # 結果のグループ（並び順・色・説明）
 $Groups = [ordered]@{
-    '要注意'   = @{ Rank = 0; Css = 'g-alert'; Desc = '振込先口座がこれまでと違う、振込先変更の記載がある、危険な添付がある。返信・格納・振込の前に、電話などで取引先に確認' }
+    '要注意'   = @{ Rank = 0; Css = 'g-alert'; Desc = '振込先口座がこれまでと違う、振込先変更の記載がある、危険な添付がある' }
     '漏れあり' = @{ Rank = 1; Css = 'g-miss';  Desc = '確認済みなのに、コピー・格納・返信・フラグのどれかが足りない' }
     'エラー'   = @{ Rank = 2; Css = 'g-error'; Desc = 'ツールで確認できなかった。メールを直接確認' }
     '請求書か要確認' = @{ Rank = 3; Css = 'g-maybe'; Desc = '本文にだけ「請求書」などがあり、差出人も業者一覧にない。請求書かどうかメールを開いて確認' }
@@ -1939,7 +1934,7 @@ $period = "$scopeText の直近 $DaysBack 日（$($since.ToString('yyyy/MM/dd'))
 if ($script:VendorListNote) { [void]$sb.Append("<div class=""notice"">$(ConvertTo-HtmlText $script:VendorListNote)</div>") }
 if ($fatal) { [void]$sb.Append("<div class=""notice""><b>途中で止まりました。</b>$(ConvertTo-HtmlText $fatal) この結果は、止まるまでに確認できた $mailCount 件分です。Outlook を開いたまま、もう一度実行してください。</div>") }
 if ($script:OcrSkipped -gt 0) { [void]$sb.Append("<div class=""notice"">文字認識を使えなかったため、添付 $($script:OcrSkipped) 件（PDF・画像）の中身を確認できませんでした（$(ConvertTo-HtmlText $script:OcrNote)）。</div>") }
-if ($counts['要注意'] -gt 0) { [void]$sb.Append("<div class=""notice""><b>要注意のメールが $($counts['要注意']) 件あります。</b>添付やリンクを開かず、メール以外の方法（登録済みの電話番号など）で取引先に確認してください。</div>") }
+if ($counts['要注意'] -gt 0) { [void]$sb.Append("<div class=""notice""><b>要注意のメールが $($counts['要注意']) 件あります。</b></div>") }
 
 [void]$sb.Append('<div class="cards">')
 [void]$sb.Append("<button class=""card g-wait"" data-filter=""todo""><span class=""n"">$todoCount</span><span class=""l"">対応が必要なもの</span><span class=""d"">OK・対象外以外のすべて</span></button>")
