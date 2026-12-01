@@ -1,0 +1,71 @@
+{
+  "Outlook": {
+    "Mailbox": "",
+    "SearchFolderName": "",
+    "Folders": [
+      "受信トレイ"
+    ],
+    "MonthsBack": 1,
+    "CopyRoot": "受信トレイ\\99.テスト",
+    "CopyFolderName": "{M}月分",
+    "ExcludeRoots": [],
+    "MarkCategory": "請求書コピー済",
+    "SkipCategories": [
+      "対象外"
+    ]
+  },
+  "Flow": {
+    "Keyword1": [
+      "請求"
+    ],
+    "Keyword2": [
+      "請求書"
+    ],
+    "SkipKeywords": [],
+    "MinImageBytes": 30000,
+    "MaxPdfPages": 2,
+    "MaxAttachmentsToRead": 5,
+    "MaxFileMB": 15
+  },
+  "InvoiceDate": {
+    "Labels": [
+      "請求日",
+      "発行日",
+      "請求書発行日",
+      "発行年月日",
+      "請求年月日",
+      "作成日",
+      "日付"
+    ],
+    "ExcludeLabels": [
+      "支払期限",
+      "お支払期限",
+      "支払期日",
+      "お支払日",
+      "支払日",
+      "振込期限",
+      "振込期日",
+      "納期",
+      "納品日",
+      "有効期限",
+      "締日",
+      "締切日",
+      "比較元",
+      "元請求",
+      "前回請求",
+      "訂正前",
+      "修正前",
+      "変更前"
+    ],
+    "UnlabeledMaxDaysBefore": 45,
+    "UnlabeledMaxDaysAfter": 7
+  },
+  "Storage": {
+    "Root": "..\\テスト格納",
+    "YearFolder": "{yyyy}",
+    "MonthFolder": "{M}月"
+  },
+  "Log": {
+    "Folder": "..\\結果"
+  }
+}

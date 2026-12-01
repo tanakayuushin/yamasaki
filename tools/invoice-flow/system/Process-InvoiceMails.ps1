@@ -1,0 +1,747 @@
+﻿<#
+.SYNOPSIS
+  請求メール処理（シンプル版）
+
+.DESCRIPTION
+  フロー：
+    過去1か月のメールを1通ずつ見る
+      ① 件名か本文に「請求」がある？                      いいえ → 次のメール
+      ② PDF か画像の添付がある？                            いいえ → 次のメール
+      ③ 本文か、添付の中（文字認識）に「請求書」がある？    いいえ → 次のメール
+      → 請求メール処理
+           ・メールをコピー先の「○月分」フォルダへコピー
+           ・添付（PDF・画像）を 格納先\<年>\<月> へ保存
+           ・しるしの分類項目を付ける
+         月 ＝ 請求書に書かれた日付の月（読み取れなければ受信した月）
+
+  先に「予定の一覧」を表示し、yes と入力したときだけ実際にコピー・保存・分類を行う。
+  すでにしるしが付いたメール、スキップする言葉を含むメールは処理しない。
+  Windows PowerShell 5.1 と、デスクトップ版（従来の）Outlook が必要。
+#>
+[CmdletBinding()]
+param([string]$ConfigPath = '')
+
+$ErrorActionPreference = 'Stop'
+
+$ScriptDir = $PSScriptRoot
+if (-not $ScriptDir -and $MyInvocation.MyCommand.Definition) { $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition }
+if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
+if (-not $ConfigPath) { $ConfigPath = Join-Path $ScriptDir 'config.json' }
+if (-not (Test-Path -LiteralPath $ConfigPath)) {
+    throw "設定ファイルが見つかりません: $ConfigPath（config.sample.json をコピーして config.json を作ってください）"
+}
+$Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$Olk  = $Config.Outlook
+$Flow = $Config.Flow
+$Sto  = $Config.Storage
+
+$PR_INTERNET_MESSAGE_ID = 'http://schemas.microsoft.com/mapi/proptag/0x1035001F'
+$PR_ATTACH_CONTENT_ID   = 'http://schemas.microsoft.com/mapi/proptag/0x3712001F'
+$PR_ATTACHMENT_HIDDEN   = 'http://schemas.microsoft.com/mapi/proptag/0x7FFE000B'
+$ImageExts = @('.jpg', '.jpeg', '.png', '.tif', '.tiff', '.bmp', '.gif')
+
+$TempDir = Join-Path ([IO.Path]::GetTempPath()) ('invoice-flow-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+
+$script:OcrReady = $null
+$script:OcrNote  = ''
+$script:LastIgnoredDate = ''
+
+# ---------------------------------------------------------------------------
+# 部品（文字の照合・文字認識・請求書の日付・Outlook の読み取り）
+# ---------------------------------------------------------------------------
+function Test-ContainsAny {
+    param([string]$Text, [object[]]$Words)
+    if ([string]::IsNullOrEmpty($Text) -or -not $Words) { return $false }
+    foreach ($w in $Words) {
+        if ($w -and $Text.IndexOf([string]$w, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    return $false
+}
+
+function ConvertTo-MatchText {
+    param([string]$s)
+    if ([string]::IsNullOrEmpty($s)) { return '' }
+    return ($s.Normalize([Text.NormalizationForm]::FormKC) -replace '\s+', '')
+}
+
+function ConvertTo-Int {
+    param([string]$s)
+    if ([string]::IsNullOrEmpty($s)) { return 0 }
+    $t = ($s.Normalize([Text.NormalizationForm]::FormKC)) -replace '[^0-9]', ''
+    if (-not $t) { return 0 }
+    return [int]$t
+}
+
+function Get-SafeFileName {
+    param([string]$Name)
+    $invalid = [IO.Path]::GetInvalidFileNameChars()
+    return (-join ($Name.ToCharArray() | ForEach-Object { if ($invalid -contains $_) { '_' } else { $_ } }))
+}
+
+function Get-FileSha256 {
+    param([string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+function Initialize-Ocr {
+    if ($null -ne $script:OcrReady) { return $script:OcrReady }
+    $script:OcrReady = $false
+    if ($PSVersionTable.PSEdition -eq 'Core') { $script:OcrNote = 'PowerShell 7 では文字認識を使えません（bat から起動してください）'; return $false }
+    try {
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+        $null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
+        $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+        $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+        $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
+        $null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime]
+        $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+        $null = [Windows.Graphics.Imaging.BitmapTransform, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+        $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+        $null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime]
+        $null = [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType = WindowsRuntime]
+        $null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+        $methods = [System.WindowsRuntimeSystemExtensions].GetMethods()
+        $script:AsTaskOp = $methods | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+        $script:AsTaskAction = $methods | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' } | Select-Object -First 1
+        $lang = New-Object Windows.Globalization.Language 'ja'
+        $script:OcrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+        if (-not $script:OcrEngine) { $script:OcrNote = '日本語の文字認識機能がインストールされていません'; return $false }
+        $script:OcrMaxDim = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+        $script:OcrReady = $true
+    } catch {
+        $script:OcrNote = "文字認識の準備に失敗しました（$($_.Exception.Message)）"
+    }
+    return $script:OcrReady
+}
+
+function Wait-WinRt {
+    param($Operation, [Type]$ResultType)
+    $task = $script:AsTaskOp.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
+    $null = $task.Wait(-1)
+    return $task.Result
+}
+
+function Wait-WinRtAction {
+    param($Operation)
+    $task = $script:AsTaskAction.Invoke($null, @($Operation))
+    $null = $task.Wait(-1)
+}
+
+function Read-OcrStream {
+    param($Stream)
+    $Stream.Seek(0)
+    $dec = Wait-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($Stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $pw = [double]$dec.PixelWidth; $ph = [double]$dec.PixelHeight
+    $scale = [Math]::Min(1.0, $script:OcrMaxDim / [Math]::Max($pw, $ph))
+    $tf = New-Object Windows.Graphics.Imaging.BitmapTransform
+    $tf.ScaledWidth  = [uint32][Math]::Max(1, [Math]::Floor($pw * $scale))
+    $tf.ScaledHeight = [uint32][Math]::Max(1, [Math]::Floor($ph * $scale))
+    $bmp = Wait-WinRt ($dec.GetSoftwareBitmapAsync(
+            [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
+            [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied,
+            $tf,
+            [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation,
+            [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    try {
+        $res = Wait-WinRt ($script:OcrEngine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+        return [string]$res.Text
+    } finally { $bmp.Dispose() }
+}
+
+function Get-OcrText {
+    param([string]$Path, [string]$Kind)
+    $sf = Wait-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Path)) ([Windows.Storage.StorageFile])
+    if ($Kind -ne 'PDF') {
+        $stream = Wait-WinRt ($sf.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+        try { return (Read-OcrStream $stream) } finally { $stream.Dispose() }
+    }
+    $pdf = Wait-WinRt ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])
+    $pages = [Math]::Min([int]$pdf.PageCount, [Math]::Max(1, [int]$Flow.MaxPdfPages))
+    $text = ''
+    for ($i = 0; $i -lt $pages; $i++) {
+        $page = $pdf.GetPage([uint32]$i)
+        $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+        try {
+            $opt = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+            $w = [Math]::Min([double]$script:OcrMaxDim, [double]$page.Size.Width * 2.5)
+            $h = [double]$page.Size.Height * ($w / [double]$page.Size.Width)
+            if ($h -gt $script:OcrMaxDim) { $w = $w * ($script:OcrMaxDim / $h) }
+            $opt.DestinationWidth = [uint32][Math]::Floor($w)
+            Wait-WinRtAction ($page.RenderToStreamAsync($stream, $opt))
+            $text += ' ' + (Read-OcrStream $stream)
+        } finally {
+            $stream.Dispose()
+            $page.Dispose()
+        }
+    }
+    return $text
+}
+
+# 請求書の日付：「請求日」などの見出しの後の日付 → 見出しのない日付は受信日に近いものだけ
+$DatePatterns = @(
+    '(?<![\d\-/.])(?<y>20\d{2})年(?<m>\d{1,2})月(?<d>\d{1,2})日?',
+    '令和(?<r>\d{1,2}|元)年(?<m>\d{1,2})月(?<d>\d{1,2})日?',
+    '(?<![\d\-/.])(?<y>20\d{2})[/.\-](?<m>\d{1,2})[/.\-](?<d>\d{1,2})(?!\d)',
+    '(?<![A-Za-z\d])R(?<r>\d{1,2})[/.\-](?<m>\d{1,2})[/.\-](?<d>\d{1,2})(?!\d)'
+)
+function Find-InvoiceDate {
+    param([string]$Text, [datetime]$Received)
+    $script:LastIgnoredDate = ''
+    $t = ConvertTo-MatchText $Text
+    if (-not $t) { return $null }
+    $labels   = @($Config.InvoiceDate.Labels | ForEach-Object { ConvertTo-MatchText $_ } | Where-Object { $_ })
+    $excludes = @($Config.InvoiceDate.ExcludeLabels | ForEach-Object { ConvertTo-MatchText $_ } | Where-Object { $_ })
+    $cands = @()
+    foreach ($p in $DatePatterns) {
+        foreach ($m in [regex]::Matches($t, $p)) {
+            if ($m.Groups['y'].Success) { $y = ConvertTo-Int $m.Groups['y'].Value }
+            else {
+                if ($m.Groups['r'].Value -eq '元') { $rr = 1 } else { $rr = ConvertTo-Int $m.Groups['r'].Value }
+                $y = 2018 + $rr
+            }
+            $mo = ConvertTo-Int $m.Groups['m'].Value
+            $d  = ConvertTo-Int $m.Groups['d'].Value
+            if ($y -lt 2000 -or $y -gt 2100 -or $mo -lt 1 -or $mo -gt 12 -or $d -lt 1 -or $d -gt 31) { continue }
+            try { $dt = (Get-Date -Year $y -Month $mo -Day $d).Date } catch { continue }   # 11月31日などはない日付
+            if ([Math]::Abs(($dt - $Received.Date).TotalDays) -gt 400) { continue }   # 受信日から離れすぎた日付は使わない
+            $from = [Math]::Max(0, $m.Index - 12)
+            $ctx = $t.Substring($from, $m.Index - $from)
+            if (Test-ContainsAny $ctx $excludes) { continue }
+            $cands += [pscustomobject]@{ Date = $dt; Pos = $m.Index; Labeled = (Test-ContainsAny $ctx $labels) }
+        }
+    }
+    if ($cands.Count -eq 0) { return $null }
+    # ① 「請求日」「発行日」などの見出しのすぐ後の日付
+    $pick = @($cands | Where-Object { $_.Labeled } | Sort-Object Pos) | Select-Object -First 1
+    if ($pick) { return $pick.Date }
+    # ② 見出しのない日付は、受信日に近いものだけ請求日とみなす（別の意味の日付を拾わないため）
+    $before = [int]$Config.InvoiceDate.UnlabeledMaxDaysBefore
+    if ($before -le 0) { $before = 45 }
+    $after = [int]$Config.InvoiceDate.UnlabeledMaxDaysAfter
+    if ($after -le 0) { $after = 7 }
+    $ordered = @($cands | Sort-Object Pos)
+    foreach ($c in $ordered) {
+        $gap = ($c.Date - $Received.Date).TotalDays
+        if ($gap -ge (0 - $before) -and $gap -le $after) { return $c.Date }
+    }
+    $script:LastIgnoredDate = $ordered[0].Date.ToString('yyyy-MM-dd')
+    return $null
+}
+
+function Get-MapiProp {
+    param($Item, [string]$Prop)
+    try { return $Item.PropertyAccessor.GetProperty($Prop) } catch { return $null }
+}
+
+function Get-SenderSmtp {
+    param($Mail)
+    try {
+        if ($Mail.SenderEmailType -eq 'EX') {
+            $ex = $Mail.Sender.GetExchangeUser()
+            if ($ex) { return [string]$ex.PrimarySmtpAddress }
+        }
+    } catch { }
+    return [string]$Mail.SenderEmailAddress
+}
+
+function Test-InlineAttachment {
+    param($Att, [string]$HtmlBody)
+    $cid = [string](Get-MapiProp $Att $PR_ATTACH_CONTENT_ID)
+    if ($cid -and $HtmlBody -and $HtmlBody.IndexOf("cid:$cid", [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    if (Get-MapiProp $Att $PR_ATTACHMENT_HIDDEN) { return $true }
+    return $false
+}
+
+function Get-AllFolders {
+    param($Folder, [bool]$IncludeSubfolders)
+    $list = @($Folder)
+    if ($IncludeSubfolders) { foreach ($sub in $Folder.Folders) { $list += Get-AllFolders $sub $true } }
+    return $list
+}
+
+function Find-SearchFolder {
+    param($Namespace, [string]$Mailbox, [string]$Name)
+    $stores = @()
+    if ($Mailbox) { try { $stores += $Namespace.Folders.Item($Mailbox).Store } catch { } }
+    else { try { $stores += $Namespace.DefaultStore } catch { } }
+    try { foreach ($st in $Namespace.Stores) { $stores += $st } } catch { }   # 見つからなければ、ほかのメールボックスも探す
+    foreach ($st in $stores) {
+        try {
+            foreach ($f in $st.GetSearchFolders()) { if ([string]$f.Name -eq $Name) { return $f } }
+        } catch { }
+    }
+    return $null
+}
+
+function Test-OutlookDisconnected {
+    param($ErrorRecord)
+    $e = $ErrorRecord.Exception
+    while ($e) {
+        if (@(-2147417848, -2147023174, -2147023170) -contains $e.HResult) { return $true }
+        $e = $e.InnerException
+    }
+    return $false
+}
+
+
+# ---------------------------------------------------------------------------
+# この処理用の部品
+# ---------------------------------------------------------------------------
+function Resolve-LocalPath {
+    param([string]$Path)
+    if ([IO.Path]::IsPathRooted($Path)) { return $Path }
+    return [IO.Path]::GetFullPath((Join-Path $ScriptDir $Path))
+}
+
+# Outlook のフォルダを道順（例：受信トレイ\99.テスト）でたどる。$Create が真なら、ないフォルダは作る。なければ $null
+function Get-OutlookFolderByPath {
+    param($Namespace, [string]$Mailbox, [string]$FolderPath, [bool]$Create)
+    if ([string]::IsNullOrWhiteSpace($Mailbox)) { $current = $Namespace.GetDefaultFolder(6).Parent }
+    else { $current = $Namespace.Folders.Item($Mailbox) }
+    foreach ($part in ($FolderPath -split '[\\/]')) {
+        if (-not $part) { continue }
+        $next = $null
+        try { $next = $current.Folders.Item($part) } catch { }
+        if (-not $next) {
+            if (-not $Create) { return $null }
+            $next = $current.Folders.Add($part)
+        }
+        $current = $next
+    }
+    return $current
+}
+
+function Get-MessageId {
+    param($Mail)
+    $id = [string](Get-MapiProp $Mail $PR_INTERNET_MESSAGE_ID)
+    if ($id) { return $id.Trim() }
+    return ('{0}|{1}|{2}' -f $Mail.Subject, ([datetime]$Mail.ReceivedTime).ToString('yyyyMMddHHmmss'), $Mail.SenderEmailAddress)
+}
+
+function Get-CategoryList {
+    param([string]$Categories)
+    return @(([string]$Categories) -split '\s*[,;、]\s*' | Where-Object { $_ })
+}
+
+# 分類項目を付ける（すでに付いていれば何もしない）
+function Add-MailCategory {
+    param($Item, [string]$Name)
+    $list = @(Get-CategoryList ([string]$Item.Categories))
+    if ($list -contains $Name) { return }
+    $list += $Name
+    $Item.Categories = ($list -join ', ')
+    $Item.Save()
+}
+
+# 同じ中身のファイルが、そのフォルダにすでにあるか
+function Find-SameFileInFolder {
+    param([string]$Folder, [string]$SourceFile)
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return '' }
+    $size = (Get-Item -LiteralPath $SourceFile).Length
+    $hash = Get-FileSha256 $SourceFile
+    foreach ($f in @(Get-ChildItem -LiteralPath $Folder -File -ErrorAction SilentlyContinue)) {
+        if ($f.Length -ne $size) { continue }
+        try { if ((Get-FileSha256 $f.FullName) -eq $hash) { return $f.FullName } } catch { }
+    }
+    return ''
+}
+
+# 同じ名前があれば「_2」「_3」… を付ける
+function Get-FreeFilePath {
+    param([string]$Folder, [string]$FileName)
+    $safe = Get-SafeFileName $FileName
+    $base = [IO.Path]::GetFileNameWithoutExtension($safe)
+    $ext  = [IO.Path]::GetExtension($safe)
+    $path = Join-Path $Folder $safe
+    $n = 2
+    while (Test-Path -LiteralPath $path) {
+        $path = Join-Path $Folder ($base + '_' + $n + $ext)
+        $n++
+    }
+    return $path
+}
+
+function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEncode([string]$s) }
+
+# 一覧を HTML と CSV に書き出す
+function Write-Report {
+    param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note)
+    $cols = @('判定', '理由', '受信日時', '差出人', '件名', '請求日', 'コピー先', '格納先', '添付ファイル', '結果')
+    $Rows | Select-Object $cols | Export-Csv -LiteralPath $CsvPath -NoTypeInformation -Encoding UTF8
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append(@'
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>請求メール処理</title>
+<style>
+body{margin:0;padding:16px;background:#f5f6f8;color:#1d2330;font:14px/1.6 "Yu Gothic UI","Meiryo",sans-serif}
+h1{font-size:20px;margin:0 0 4px}.note{color:#5d6473;margin:0 0 12px}
+table{border-collapse:collapse;width:100%;background:#fff}
+th,td{border:1px solid #dde1e7;padding:6px 8px;text-align:left;vertical-align:top;word-break:break-all}
+th{background:#eef1f5;white-space:nowrap}
+tr.do td:first-child{background:#e3f2e5;font-weight:700}
+tr.skip td:first-child{background:#fff4d6}
+tr.out td{color:#7a808c}
+.ok{color:#2e7d32;font-weight:700}.ng{color:#c62828;font-weight:700}
+</style></head><body>
+'@)
+    [void]$sb.Append("<h1>$(ConvertTo-HtmlText $Title)</h1><p class=""note"">$(ConvertTo-HtmlText $Note)</p><table><tr>")
+    foreach ($c in $cols) { [void]$sb.Append("<th>$(ConvertTo-HtmlText $c)</th>") }
+    [void]$sb.Append('</tr>')
+    foreach ($r in $Rows) {
+        $cls = 'out'
+        if ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
+        [void]$sb.Append("<tr class=""$cls"">")
+        foreach ($c in $cols) {
+            $v = [string]$r.$c
+            $td = ConvertTo-HtmlText $v
+            if ($c -eq '結果' -and $v) {
+                if ($v -like '完了*') { $td = "<span class=""ok"">$td</span>" } elseif ($v -like 'エラー*') { $td = "<span class=""ng"">$td</span>" }
+            }
+            [void]$sb.Append("<td>$td</td>")
+        }
+        [void]$sb.Append('</tr>')
+    }
+    [void]$sb.Append('</table></body></html>')
+    [System.IO.File]::WriteAllText($HtmlPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+}
+
+function New-Row {
+    return [pscustomobject][ordered]@{
+        判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 結果 = ''
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 1. Outlook に接続
+# ---------------------------------------------------------------------------
+if (-not (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue)) {
+    Write-Host 'Outlook が開いていないため起動します。少しお待ちください...'
+    try { Start-Process 'outlook.exe' } catch { throw 'Outlook を起動できませんでした。Outlook を開いてから、もう一度実行してください。' }
+    $waited = 0
+    while (-not (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue) -and $waited -lt 60) { Start-Sleep -Seconds 2; $waited += 2 }
+    Start-Sleep -Seconds 15
+}
+Write-Host 'Outlook に接続しています...（終わるまで Outlook を閉じないでください）'
+$outlook = New-Object -ComObject Outlook.Application
+$ns      = $outlook.GetNamespace('MAPI')
+$mailbox = [string]$Olk.Mailbox
+
+$months = [int]$Olk.MonthsBack
+if ($months -le 0) { $months = 1 }
+$since  = (Get-Date).Date.AddMonths(0 - $months)
+$filter = "[ReceivedTime] >= '" + $since.ToString('g') + "'"
+
+$markCategory = [string]$Olk.MarkCategory
+$storageRoot  = Resolve-LocalPath ([string]$Sto.Root)
+$rows  = New-Object System.Collections.Generic.List[object]
+$count = 0
+$fatal = ''
+$ocrOk = $true
+
+try {
+    # --- 調べない場所（コピー先や、人がコピーした控えのフォルダ） ---
+    $excludePaths = @()
+    foreach ($p in (@($Olk.ExcludeRoots) + @([string]$Olk.CopyRoot))) {
+        if (-not $p) { continue }
+        $ef = Get-OutlookFolderByPath $ns $mailbox ([string]$p) $false
+        if ($ef) { $excludePaths += [string]$ef.FolderPath }
+    }
+
+    # --- コピー先にすでにあるメール（二重にコピーしないため） ---
+    $copied = @{}
+    $copyRoot = Get-OutlookFolderByPath $ns $mailbox ([string]$Olk.CopyRoot) $false
+    if ($copyRoot) {
+        $cf = "[ReceivedTime] >= '" + $since.AddDays(-1).ToString('g') + "'"
+        foreach ($folder in (Get-AllFolders $copyRoot $true)) {
+            foreach ($ci in $folder.Items.Restrict($cf)) {
+                try { if ($ci.Class -eq 43) { $copied[(Get-MessageId $ci)] = [string]$folder.Name } }
+                finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
+            }
+        }
+    }
+
+    # --- 調べるメール ---
+    $sources = @()
+    $sfName = [string]$Olk.SearchFolderName
+    if ($sfName) {
+        $sf = Find-SearchFolder $ns $mailbox $sfName
+        if ($sf) { $sources += [pscustomobject]@{ Label = "「$sfName」"; Folder = $sf } }
+        else { Write-Host "※ 検索フォルダー「$sfName」が見つからないため、受信トレイなど設定のフォルダを調べます。" -ForegroundColor Yellow }
+    }
+    if ($sources.Count -eq 0) {
+        foreach ($fp in @($Olk.Folders)) {
+            $fd = Get-OutlookFolderByPath $ns $mailbox ([string]$fp) $false
+            if ($fd) { $sources += [pscustomobject]@{ Label = [string]$fd.FolderPath; Folder = $fd } }
+        }
+    }
+    if ($sources.Count -eq 0) { throw '調べるフォルダが見つかりません（config.json の Outlook の設定を確認してください）。' }
+
+    foreach ($src in $sources) {
+        Write-Host ('メールを確認中: ' + $src.Label + '（' + $since.ToString('yyyy/MM/dd') + ' 以降）')
+        try { $items = $src.Folder.Items.Restrict($filter) } catch { $items = $src.Folder.Items }
+        $newFirst = $false
+        try { $items.Sort('[ReceivedTime]', $true); $newFirst = $true } catch { }
+
+        foreach ($mail in $items) {
+            $attObjs = @()
+            try {
+                if ($mail.Class -ne 43) { continue }
+                $received = [datetime]$mail.ReceivedTime
+                if ($received -lt $since) { if ($newFirst) { break } else { continue } }
+                $mailFolder = ''; $mailStore = ''
+                try {
+                    $parent = $mail.Parent
+                    $mailFolder = [string]$parent.FolderPath
+                    $mailStore  = [string]$parent.StoreID
+                    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($parent)
+                } catch { }
+                $inExcluded = $false
+                foreach ($ep in $excludePaths) { if ($mailFolder -and $mailFolder.StartsWith($ep)) { $inExcluded = $true } }
+                if ($inExcluded) { continue }
+                $count++
+                if (($count % 25) -eq 0) { Write-Progress -Activity 'メールを確認中' -Status "$count 件目" }
+
+                $subject = [string]$mail.Subject
+                $body    = [string]$mail.Body
+
+                # ① 件名か本文に「請求」がある？
+                if (-not (Test-ContainsAny "$subject`n$body" $Flow.Keyword1)) { continue }
+
+                $row = New-Row
+                $row.受信日時 = $received.ToString('yyyy/MM/dd HH:mm')
+                $row.差出人   = [string]$mail.SenderName
+                $row.件名     = $subject
+                $row.EntryID  = [string]$mail.EntryID
+                $row.StoreID  = $mailStore
+
+                # ② PDF か画像の添付がある？（本文に埋め込まれた画像や小さい画像は数えない）
+                $htmlBody = ''
+                try { $htmlBody = [string]$mail.HTMLBody } catch { }
+                foreach ($att in $mail.Attachments) {
+                    if ($att.Type -ne 1) { continue }
+                    $name = [string]$att.FileName
+                    $ext  = [IO.Path]::GetExtension($name).ToLower()
+                    if ($ext -eq '.pdf') { $kind = 'PDF' }
+                    elseif ($ImageExts -contains $ext) {
+                        if ([double]$att.Size -lt [double]$Flow.MinImageBytes) { continue }
+                        if (Test-InlineAttachment $att $htmlBody) { continue }
+                        $kind = '画像'
+                    }
+                    else { continue }
+                    $attObjs += [pscustomobject]@{ Att = $att; Name = $name; Kind = $kind; Temp = ''; HasWord = $false; Date = $null }
+                }
+                $row.添付ファイル = (@($attObjs | ForEach-Object { $_.Name }) -join ' / ')
+                if ($attObjs.Count -eq 0) {
+                    $row.判定 = '対象外'; $row.理由 = '② PDF・画像の添付がない'
+                    $rows.Add($row); continue
+                }
+
+                # スキップするもの（しるし済み・対象外の分類・スキップする言葉）
+                $cats = @(Get-CategoryList ([string]$mail.Categories))
+                if ($markCategory -and ($cats -contains $markCategory)) {
+                    $row.判定 = 'スキップ'; $row.理由 = "処理済み（分類「$markCategory」あり）"
+                    $rows.Add($row); continue
+                }
+                $skipCat = @($cats | Where-Object { @($Olk.SkipCategories) -contains $_ }) | Select-Object -First 1
+                if ($skipCat) {
+                    $row.判定 = 'スキップ'; $row.理由 = "分類「$skipCat」あり"
+                    $rows.Add($row); continue
+                }
+                $skipWord = ''
+                foreach ($w in @($Flow.SkipKeywords)) {
+                    if ($w -and ("$subject`n$body`n$($row.添付ファイル)").IndexOf([string]$w, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $skipWord = [string]$w; break }
+                }
+                if ($skipWord) {
+                    $row.判定 = 'スキップ'; $row.理由 = "「$skipWord」のメールのため"
+                    $rows.Add($row); continue
+                }
+
+                # ③ 本文か、添付の中に「請求書」がある？（添付は文字認識で読む。日付もここで読む）
+                $bodyHas = Test-ContainsAny $body $Flow.Keyword2
+                $key2 = @($Flow.Keyword2 | ForEach-Object { ConvertTo-MatchText ([string]$_) } | Where-Object { $_ })
+                $read = 0
+                foreach ($a in $attObjs) {
+                    $tmp = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '_' + (Get-SafeFileName $a.Name))
+                    $a.Att.SaveAsFile($tmp)
+                    $a.Temp = $tmp
+                    if ($read -ge [int]$Flow.MaxAttachmentsToRead) { continue }
+                    if ([double]$a.Att.Size -gt [double]$Flow.MaxFileMB * 1MB) { continue }
+                    if (-not (Initialize-Ocr)) { $ocrOk = $false; continue }
+                    $read++
+                    try {
+                        $text = Get-OcrText $tmp $a.Kind
+                        $a.HasWord = Test-ContainsAny (ConvertTo-MatchText $text) $key2
+                        $a.Date = Find-InvoiceDate $text $received
+                    } catch { }
+                }
+                $attHas = @($attObjs | Where-Object { $_.HasWord }).Count -gt 0
+                if (-not $bodyHas -and -not $attHas) {
+                    $row.判定 = '対象外'
+                    if ($ocrOk) { $row.理由 = '③ 本文にも添付の中にも「請求書」がない' } else { $row.理由 = '③ 本文に「請求書」がない（添付は文字認識が使えず未確認）' }
+                    $rows.Add($row); continue
+                }
+
+                # 月 ＝ 請求書に書かれた日付の月（「請求書」があった添付の日付を優先）。読み取れなければ受信した月
+                $dated = @($attObjs | Where-Object { $_.HasWord -and $_.Date }) | Select-Object -First 1
+                if (-not $dated) { $dated = @($attObjs | Where-Object { $_.Date }) | Select-Object -First 1 }
+                if ($dated) { $invDate = [datetime]$dated.Date; $row.請求日 = $invDate.ToString('yyyy/MM/dd') }
+                else { $invDate = $received; $row.請求日 = '読み取れず（受信した月で処理）' }
+
+                $row.CopyFolderName = ([string]$Olk.CopyFolderName).Replace('{M}', [string]$invDate.Month).Replace('{MM}', $invDate.ToString('MM')).Replace('{yyyy}', $invDate.ToString('yyyy'))
+                $yearName  = ([string]$Sto.YearFolder).Replace('{yyyy}', $invDate.ToString('yyyy'))
+                $monthName = ([string]$Sto.MonthFolder).Replace('{M}', [string]$invDate.Month).Replace('{MM}', $invDate.ToString('MM'))
+                $row.DestDir = Join-Path (Join-Path $storageRoot $yearName) $monthName
+                $row.MessageId = Get-MessageId $mail
+                $row.CopyExists = $copied.ContainsKey($row.MessageId)
+                $row.Files = @($attObjs | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Temp = $_.Temp } })
+
+                $row.コピー先 = ([string]$Olk.CopyRoot) + '\' + $row.CopyFolderName
+                if ($row.CopyExists) { $row.コピー先 += '（コピー済み）' }
+                $row.格納先 = $row.DestDir
+                $row.判定 = '処理する'
+                $why = @()
+                if ($bodyHas) { $why += '本文に「請求書」' }
+                if ($attHas) { $why += '添付の中に「請求書」' }
+                $row.理由 = ($why -join '・')
+                $rows.Add($row)
+            }
+            catch {
+                if (Test-OutlookDisconnected $_) { throw }
+                $er = New-Row
+                try { $er.受信日時 = ([datetime]$mail.ReceivedTime).ToString('yyyy/MM/dd HH:mm'); $er.差出人 = [string]$mail.SenderName; $er.件名 = [string]$mail.Subject } catch { }
+                $er.判定 = '対象外'; $er.理由 = "確認中にエラー：$($_.Exception.Message)"
+                $rows.Add($er)
+            }
+            finally {
+                foreach ($a in @($attObjs)) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($a.Att) } catch { } }
+                try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($mail) } catch { }
+                if (($count % 50) -eq 0) { [GC]::Collect(); [GC]::WaitForPendingFinalizers() }
+            }
+        }
+    }
+}
+catch {
+    if (Test-OutlookDisconnected $_) { $fatal = 'Outlook との接続が途中で切れました（Outlook が閉じた可能性があります）。' }
+    else { $fatal = "途中で止まりました: $($_.Exception.Message)" }
+}
+Write-Progress -Activity 'メールを確認中' -Completed
+
+# ---------------------------------------------------------------------------
+# 2. 予定の一覧を表示
+# ---------------------------------------------------------------------------
+$logDir = Resolve-LocalPath ([string]$Config.Log.Folder)
+if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+$stamp    = (Get-Date).ToString('yyyyMMdd_HHmmss')
+$htmlPath = Join-Path $logDir ("請求メール処理_$stamp.html")
+$csvPath  = Join-Path $logDir ("請求メール処理_$stamp.csv")
+
+$order  = @{ '処理する' = 0; 'スキップ' = 1; '対象外' = 2 }
+$sorted = @($rows | Sort-Object @{ Expression = { $order[[string]$_.判定] } }, @{ Expression = { $_.受信日時 }; Descending = $true })
+$todo   = @($sorted | Where-Object { $_.判定 -eq '処理する' })
+
+$note = "調べたメール $count 件のうち、「請求」を含むもの $($sorted.Count) 件。処理する $($todo.Count) 件。まだ何も変更していません。"
+if ($fatal) { $note = "$fatal ここまでの分を表示しています。" + $note }
+Write-Report $sorted $htmlPath $csvPath '請求メール処理：予定の一覧（まだ実行していません）' $note
+
+Write-Host ''
+Write-Host '================ 予定 ================'
+Write-Host "調べたメール            : $count 件"
+Write-Host "「請求」を含むメール    : $($sorted.Count) 件"
+Write-Host "  処理する              : $($todo.Count) 件" -ForegroundColor Green
+Write-Host "  スキップ              : $(@($sorted | Where-Object { $_.判定 -eq 'スキップ' }).Count) 件"
+Write-Host "  対象外                : $(@($sorted | Where-Object { $_.判定 -eq '対象外' }).Count) 件"
+if (-not $ocrOk) { Write-Host ("※ 文字認識が使えないため、添付の中の「請求書」と日付は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
+if ($fatal) { Write-Host "※ $fatal" -ForegroundColor Red }
+Write-Host ''
+Write-Host "コピー先（Outlook）     : $($Olk.CopyRoot)\○月分"
+Write-Host "格納先（フォルダ）      : $storageRoot\<年>\<月>"
+Write-Host "付ける分類項目          : $markCategory"
+Write-Host "予定の一覧              : $htmlPath"
+try { Start-Process -FilePath $htmlPath } catch { }
+
+$done = $false
+if ($todo.Count -eq 0) {
+    Write-Host ''
+    Write-Host '処理するメールはありません。'
+}
+elseif ($fatal) {
+    Write-Host ''
+    Write-Host '途中で止まったため、実行はしません。Outlook を開いたまま、もう一度やり直してください。' -ForegroundColor Red
+}
+else {
+    Write-Host ''
+    Write-Host "上の $($todo.Count) 件について、メールのコピー・添付の格納・分類項目の設定を行います。" -ForegroundColor Cyan
+    $answer = Read-Host '実行する場合は yes と入力して Enter（それ以外は何もせず終了）'
+    if ($answer -eq 'yes') {
+        # -------------------------------------------------------------------
+        # 3. 実行（コピー → 格納 → 分類項目）
+        # -------------------------------------------------------------------
+        $copyRoot = Get-OutlookFolderByPath $ns $mailbox ([string]$Olk.CopyRoot) $true
+        if ($markCategory) { try { if (-not $ns.Categories.Item($markCategory)) { [void]$ns.Categories.Add($markCategory) } } catch { try { [void]$ns.Categories.Add($markCategory) } catch { } } }
+        $i = 0
+        foreach ($row in $todo) {
+            $i++
+            Write-Progress -Activity '実行中' -Status "$i / $($todo.Count)" -PercentComplete (100 * $i / $todo.Count)
+            $did = @()
+            try {
+                if ($row.StoreID) { $mail = $ns.GetItemFromID($row.EntryID, $row.StoreID) } else { $mail = $ns.GetItemFromID($row.EntryID) }
+
+                # メールをコピー（すでにコピーがあればしない）
+                $copyItem = $null
+                if (-not $row.CopyExists) {
+                    $dest = $null
+                    try { $dest = $copyRoot.Folders.Item($row.CopyFolderName) } catch { }
+                    if (-not $dest) { $dest = $copyRoot.Folders.Add($row.CopyFolderName) }
+                    $tmpCopy  = $mail.Copy()
+                    $copyItem = $tmpCopy.Move($dest)
+                    $did += 'コピー'
+                } else { $did += 'コピー済みのため省略' }
+
+                # 添付を格納（同じ中身のファイルがあれば入れない）
+                if (-not (Test-Path -LiteralPath $row.DestDir)) { New-Item -ItemType Directory -Path $row.DestDir -Force | Out-Null }
+                $saved = 0; $same = 0
+                foreach ($f in @($row.Files)) {
+                    if (Find-SameFileInFolder $row.DestDir $f.Temp) { $same++; continue }
+                    Copy-Item -LiteralPath $f.Temp -Destination (Get-FreeFilePath $row.DestDir $f.Name)
+                    $saved++
+                }
+                $did += "格納 $saved 件"
+                if ($same -gt 0) { $did += "同じファイルがあり省略 $same 件" }
+
+                # しるしの分類項目（コピー元とコピー先）
+                if ($markCategory) {
+                    Add-MailCategory $mail $markCategory
+                    if ($copyItem) { Add-MailCategory $copyItem $markCategory }
+                    $did += '分類'
+                }
+                $row.結果 = '完了（' + ($did -join '、') + '）'
+            }
+            catch {
+                $row.結果 = 'エラー：' + $_.Exception.Message + $(if ($did.Count) { '（済：' + ($did -join '、') + '）' } else { '' })
+            }
+        }
+        Write-Progress -Activity '実行中' -Completed
+        $done = $true
+        $okCount = @($todo | Where-Object { $_.結果 -like '完了*' }).Count
+        $ngCount = @($todo | Where-Object { $_.結果 -like 'エラー*' }).Count
+        Write-Report $sorted $htmlPath $csvPath '請求メール処理：実行結果' "処理する $($todo.Count) 件のうち、完了 $okCount 件、エラー $ngCount 件。"
+        Write-Host ''
+        Write-Host '================ 結果 ================'
+        Write-Host "完了   : $okCount 件" -ForegroundColor Green
+        if ($ngCount -gt 0) { Write-Host "エラー : $ngCount 件（一覧の「結果」を見てください）" -ForegroundColor Red }
+        Write-Host "結果の一覧 : $htmlPath"
+        try { Start-Process -FilePath $htmlPath } catch { }
+    }
+    else {
+        Write-Host '何も変更せずに終了しました。'
+    }
+}
+
+Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ns) } catch { }
+try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($outlook) } catch { }

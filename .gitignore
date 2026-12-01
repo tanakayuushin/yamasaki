@@ -7,3 +7,7 @@ tools/invoice-check/使い方ガイド.html
 請求書メールチェック.zip
 上司への確認事項_5項目.txt
 tools/invoice-check/業者一覧.xlsx
+tools/invoice-flow/system/config.json
+tools/invoice-flow/結果/
+tools/invoice-flow/テスト格納/
+請求メール処理.zip
