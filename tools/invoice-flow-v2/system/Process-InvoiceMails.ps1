@@ -574,7 +574,7 @@ function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
         フォルダ = ''; 照合 = ''; 分類項目 = ''; フラグ = ''
-        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''
     }
 }
 
@@ -968,6 +968,7 @@ function Get-MailJudgement {
     try { $htmlBody = [string]$Mail.HTMLBody } catch { }
     $senderAdr = ''
     try { $senderAdr = Get-SenderSmtp $Mail } catch { }
+    $row.SenderAdr = ([string]$senderAdr).ToLower().Trim()
     $textHasWeak   = Test-ContainsAny "$subject`n$body" $Flow.Keyword1
     $textHasStrong = Test-ContainsAny "$subject`n$body" $Flow.Keyword2
 
@@ -1335,7 +1336,8 @@ else {
                         if ($rt -lt $since) { continue }
                         $mid = Get-MessageId $ci
                         if (-not $human.ContainsKey($mid)) {
-                            $human[$mid] = [pscustomobject]@{ Folder = [string]$folder.Name; Subject = [string]$ci.Subject; Sender = [string]$ci.SenderName; Received = $rt; Categories = [string]$ci.Categories; Found = $false }
+                            $human[$mid] = [pscustomobject]@{ Folder = [string]$folder.Name; Subject = [string]$ci.Subject; Sender = [string]$ci.SenderName; Received = $rt; Categories = [string]$ci.Categories; Found = $false; SenderAdr = '' }
+                            try { $human[$mid].SenderAdr = ([string](Get-SenderSmtp $ci)).ToLower().Trim() } catch { }
                         }
                     }
                     finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
@@ -1415,6 +1417,30 @@ else {
         # --- 照合：人が処理したメールと、ツールが拾うメールを、識別番号で1通ずつ突き合わせる ---
         $out = New-Object System.Collections.Generic.List[object]
         $picked = @('処理する', '要確認', '要確認（リンク）', '手作業で確認')
+        # 人が処理したメールの差出人（アドレスと、会社ごとのドメイン。フリーメールなど共用のドメインは除く）
+        $humanAdrs = @{}; $humanDomains = @{}
+        $sharedDomains = @($Config.VendorList.SharedDomains | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLower() })
+        foreach ($hk in @($human.Keys)) {
+            $ha = [string]$human[$hk].SenderAdr
+            if (-not $ha) { continue }
+            $humanAdrs[$ha] = $true
+            $hd = ''
+            try { $hd = [string](Get-BaseDomain (Get-AddrDomain $ha)) } catch { }
+            if ($hd -and ($sharedDomains -notcontains $hd)) { $humanDomains[$hd] = $true }
+        }
+        foreach ($row in $allRows) {
+            $ra = [string]$row.SenderAdr
+            if (-not $ra) { $row.差出人の区分 = '不明'; continue }
+            $rd = ''
+            try { $rd = [string](Get-BaseDomain (Get-AddrDomain $ra)) } catch { }
+            $inHuman = ($humanAdrs.ContainsKey($ra) -or ($rd -and $humanDomains.ContainsKey($rd)))
+            $inList = $false
+            try { if (Find-VendorBySender $ra) { $inList = $true } } catch { }
+            if ($inHuman -and $inList) { $row.差出人の区分 = '処理済みと同じ差出人・業者一覧にあり' }
+            elseif ($inHuman) { $row.差出人の区分 = '処理済みと同じ差出人' }
+            elseif ($inList) { $row.差出人の区分 = '業者一覧にあり' }
+            else { $row.差出人の区分 = 'どちらでもない' }
+        }
         foreach ($row in $allRows) {
             $h = $null
             if ($row.MessageId -and $human.ContainsKey($row.MessageId)) { $h = $human[$row.MessageId]; $h.Found = $true }
@@ -1453,7 +1479,7 @@ else {
         $note = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメールで、人が処理したもの $($human.Count) 件と、ツールが拾うものを、メールの識別番号で1通ずつ突き合わせました（何も変更していません）。" +
                 "一致 $nMatch 件／取りこぼし $nMiss 件／元のメールが見つからない $nGone 件／スキップ $nSkip 件／ツールだけ $nOnly 件。"
         if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', 'フラグ', '添付ファイル')
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル')
 
         Write-Host ''
         Write-Host '================ 照合 ================'
@@ -1496,6 +1522,25 @@ else {
                 Write-Host ("  フラグ {0} : {1} 件（{2}）" -f $g.Name, $g.Count, ($parts -join '、'))
             }
         }
+        if ($only.Count -gt 0) {
+            Write-Host '差出人ごと（人が処理したメールと同じ差出人か、業者一覧にあるか）:'
+            foreach ($g in ($only | Group-Object 差出人の区分 | Sort-Object Count -Descending)) {
+                $parts = @($g.Group | Group-Object 判定 | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
+                Write-Host ("  {0} : {1} 件（{2}）" -f $g.Name, $g.Count, ($parts -join '、'))
+            }
+            $op = @($only | Where-Object { $_.判定 -eq '処理する' })
+            if ($op.Count -gt 0) {
+                Write-Host '「処理する」の、請求書に書かれた日付の月ごと:'
+                foreach ($g in ($op | Group-Object { $d = [string]$_.請求日; if ($d -match '^\d{4}/\d{2}') { $d.Substring(0, 7) } else { '読み取れず' } } | Sort-Object Name)) {
+                    $parts = @($g.Group | Group-Object { ([string]$_.受信日時).Substring(0, 7) } | Sort-Object Name | ForEach-Object { "$($_.Name) 受信 $($_.Count)" })
+                    Write-Host ("  請求日 {0} : {1} 件（{2}）" -f $g.Name, $g.Count, ($parts -join '、'))
+                }
+            }
+        }
+        # 参考：調べた全メールのフラグ（「完了」が請求書の処理のしるしになるかを見る）
+        Write-Host ''
+        Write-Host '---- 参考：調べた全メールのフラグ ----'
+        foreach ($g in ($allRows | Group-Object フラグ | Sort-Object Count -Descending)) { Write-Host ("  フラグ {0} : {1} 件" -f $(if ($g.Name) { $g.Name } else { '不明' }), $g.Count) }
         # 「一致」（人が処理し、ツールも拾う）の内訳
         $matched = @($csorted | Where-Object { $_.照合 -like '一致*' })
         if ($matched.Count -gt 0) {
@@ -1506,6 +1551,13 @@ else {
             if ($ml.Count -gt 0) { Write-Host ("  要確認（リンク）のうち、請求書用かは不明のリンク : {0} 件" -f @($ml | Where-Object { $_.LinkWeak }).Count) }
             Write-Host '元のメールのフラグごと:'
             foreach ($g in ($matched | Group-Object フラグ | Sort-Object Count -Descending)) { Write-Host ("  フラグ {0} : {1} 件" -f $g.Name, $g.Count) }
+            Write-Host '差出人ごと:'
+            foreach ($g in ($matched | Group-Object 差出人の区分 | Sort-Object Count -Descending)) { Write-Host ("  {0} : {1} 件" -f $g.Name, $g.Count) }
+            $mp = @($matched | Where-Object { $_.判定 -eq '処理する' })
+            if ($mp.Count -gt 0) {
+                Write-Host '「処理する」の、請求書の日付の月と、人がコピーしたフォルダ:'
+                foreach ($g in ($mp | Group-Object { $d = [string]$_.請求日; $m = if ($d -match '^\d{4}/\d{2}') { $d.Substring(0, 7) } else { '読み取れず' }; "請求日 $m → フォルダ「$($_.フォルダ)」" } | Sort-Object Name)) { Write-Host ("  {0} : {1} 件" -f $g.Name, $g.Count) }
+            }
         }
         $missed = @($csorted | Where-Object { $_.照合 -like '取りこぼし*' })
         if ($missed.Count -gt 0) {
