@@ -1,9 +1,9 @@
 ﻿<#
 .SYNOPSIS
-  請求書メール 対応チェック（直近1週間版）
+  請求書メール 対応チェック
 
 .DESCRIPTION
-  直近の受信メール（既定は7日間）から請求書メール（PDF・画像・Excel・ZIP の添付、または請求書取得用のリンクがあるもの）を見つけ、
+  直近の受信メール（既定は31日間）から請求書メール（PDF・画像・Excel・ZIP の添付、または請求書取得用のリンクがあるもの）を見つけ、
   件名・本文・添付ファイル名に「請求書」などがなければ、添付の中身（文字認識など）も確認する。
   社内の対応ルールどおりに処理されているかをチェックして、結果の画面（HTML）と CSV を出力する。
 
@@ -1479,12 +1479,25 @@ try {
 
                     # 請求月 = 請求書に書かれた日付の月（請求書のファイルを文字認識などで読む）
                     $invMonth = $null
+                    $invDate = ''
                     if ($mode -ne 'link' -and $Insp.Enabled) {
                         foreach ($a in $files) {
                             if ($a.Kind -eq 'ZIP') { continue }
                             if ([double]$a.Att.Size -gt [double]$Insp.MaxFileMB * 1MB) { continue }
                             $fi = Get-AttachmentFinding $a $received
-                            if ($fi.Month) { $invMonth = $fi.Month; break }
+                            if ($fi.Month) {
+                                $invMonth = $fi.Month
+                                if ($fi.Feat) { $invDate = [string](ConvertFrom-Features $fi.Feat).Date }
+                                break
+                            }
+                        }
+                    }
+                    # 請求書の日付と、メールの受信日が大きく離れていないか（既定は2か月以上）
+                    $gapMonths = [int]$Caution.DateGapMonths
+                    if ($invDate -and $gapMonths -gt 0) {
+                        $idt = [datetime]::ParseExact($invDate, 'yyyy-MM-dd', $null)
+                        if ($idt -le $received.Date.AddMonths(-$gapMonths) -or $idt -ge $received.Date.AddMonths($gapMonths)) {
+                            $warn += "請求書の日付（$($idt.ToString('yyyy/MM/dd'))）が、受信日（$($received.ToString('yyyy/MM/dd'))）と $gapMonths か月以上離れている"
                         }
                     }
                     if ($invMonth) {
@@ -1832,7 +1845,7 @@ if ($keep -gt 0) {
 
 # 結果のグループ（並び順・色・説明）
 $Groups = [ordered]@{
-    '要注意'   = @{ Rank = 0; Css = 'g-alert'; Desc = '振込先口座がこれまでと違う、振込先変更の記載がある、危険な添付がある' }
+    '要注意'   = @{ Rank = 0; Css = 'g-alert'; Desc = '振込先口座がこれまでと違う、請求書の日付が受信日と大きく離れている、振込先変更の記載がある、危険な添付がある' }
     '漏れあり' = @{ Rank = 1; Css = 'g-miss';  Desc = '確認済みなのに、コピー・格納・返信・フラグのどれかが足りない' }
     'エラー'   = @{ Rank = 2; Css = 'g-error'; Desc = 'ツールで確認できなかった。メールを直接確認' }
     '請求書か要確認' = @{ Rank = 3; Css = 'g-maybe'; Desc = '本文にだけ「請求書」などがあり、差出人も業者一覧にない。請求書かどうかメールを開いて確認' }

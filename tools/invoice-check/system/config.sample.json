@@ -6,7 +6,7 @@
       "受信トレイ"
     ],
     "IncludeSubfolders": false,
-    "DaysBack": 7,
+    "DaysBack": 31,
     "CopyRootFolder": "受信トレイ\\請求書"
   },
   "Rules": {
@@ -161,7 +161,8 @@
       ".xlsm",
       ".docm",
       ".pptm"
-    ]
+    ],
+    "DateGapMonths": 2
   },
   "AccountCheck": {
     "Enabled": true,
