@@ -761,7 +761,7 @@ function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
         フォルダ = ''; 照合 = ''; 分類項目 = ''; フラグ = ''
-        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''
     }
 }
 
@@ -1158,6 +1158,7 @@ function Get-MailJudgement {
     $row.SenderAdr = ([string]$senderAdr).ToLower().Trim()
     $textHasWeak   = Test-ContainsAny "$subject`n$body" $Flow.Keyword1
     $textHasStrong = Test-ContainsAny "$subject`n$body" $Flow.Keyword2
+    if ($textHasWeak) { $row.TextWord = 'あり' } else { $row.TextWord = 'なし' }
 
     # --- 飛ばすもの ---
     $cats = @(Get-CategoryList ([string]$Mail.Categories))
@@ -1766,6 +1767,16 @@ else {
                     $parts = @($g.Group | Group-Object DateSource | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
                     Write-Host ("  {0} : {1} 件（{2}）" -f $g.Name, $g.Count, ($parts -join '、'))
                 }
+            }
+        }
+        # 参考：添付を先に見ることの効果（件名・本文に「請求」がないメールを、どれだけ拾っているか）
+        Write-Host ''
+        Write-Host '---- 参考：件名・本文に「請求」があるか（添付を先に見る効果） ----'
+        foreach ($kind in @('一致', 'ツールだけ')) {
+            $kr = @($csorted | Where-Object { $_.照合 -like ($kind + '*') })
+            foreach ($g in ($kr | Group-Object TextWord | Sort-Object Name)) {
+                $parts = @($g.Group | Group-Object 判定 | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
+                Write-Host ("  {0}・件名や本文に「請求」{1} : {2} 件（{3}）" -f $kind, $g.Name, $g.Count, ($parts -join '、'))
             }
         }
         # 参考：調べた全メールのフラグ（「完了」が請求書の処理のしるしになるかを見る）
