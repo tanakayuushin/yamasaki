@@ -438,6 +438,26 @@ $filter = "[ReceivedTime] >= '" + $since.ToString('g') + "'"
 
 $markCategory = [string]$Olk.MarkCategory
 $storageRoot  = Resolve-LocalPath ([string]$Sto.Root)
+# 格納先の確認。絶対パスで指定されたフォルダは勝手に作らない（空白の全角・半角の違いだけなら、実際にあるフォルダを使う）
+if (-not (Test-Path -LiteralPath $storageRoot -PathType Container)) {
+    if ([IO.Path]::IsPathRooted([string]$Sto.Root)) {
+        $found = ''
+        $parentDir = Split-Path -Parent $storageRoot
+        if ($parentDir -and (Test-Path -LiteralPath $parentDir -PathType Container)) {
+            $want = ConvertTo-MatchText (Split-Path -Leaf $storageRoot)
+            $hit = Get-ChildItem -LiteralPath $parentDir -Directory -ErrorAction SilentlyContinue | Where-Object { (ConvertTo-MatchText $_.Name) -eq $want } | Select-Object -First 1
+            if ($hit) { $found = $hit.FullName }
+        }
+        if (-not $found) {
+            Write-Host "格納先のフォルダが見つかりません: $storageRoot" -ForegroundColor Red
+            Write-Host 'ドライブがつながっているか、フォルダの名前が合っているかを確認してください。何も変更せずに終了します。' -ForegroundColor Red
+            exit 1
+        }
+        $storageRoot = $found
+    } else {
+        New-Item -ItemType Directory -Path $storageRoot -Force | Out-Null
+    }
+}
 $rows  = New-Object System.Collections.Generic.List[object]
 $count = 0
 $fatal = ''
