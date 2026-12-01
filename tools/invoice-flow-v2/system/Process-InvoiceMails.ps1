@@ -613,6 +613,226 @@ function Get-InvoiceLinks {
 }
 
 # ---------------------------------------------------------------------------
+# 業者一覧（Excel）：ファイル名に付ける会社名を、一覧の正しい表記にそろえる
+# ---------------------------------------------------------------------------
+function Get-AddrDomain {
+    param([string]$Addr)
+    if ($Addr -match '@([^@>\s]+)\s*>?\s*$') { return $Matches[1].ToLower().Trim().TrimEnd('.') }
+    return ''
+}
+function Get-BaseDomain {
+    param([string]$HostName)
+    $p = @($HostName.ToLower().TrimEnd('.') -split '\.' | Where-Object { $_ })
+    if ($p.Count -ge 3 -and $p[-1] -eq 'jp' -and @('co', 'ne', 'or', 'ac', 'go', 'ed', 'gr', 'lg', 'ad') -contains $p[-2]) { return ($p[-3..-1] -join '.') }
+    if ($p.Count -ge 2) { return ($p[-2..-1] -join '.') }
+    return $HostName.ToLower()
+}
+
+function Get-ZipXml {
+    param($Zip, [string]$Name)
+    $e = $Zip.GetEntry($Name)
+    if (-not $e) { return $null }
+    $reader = New-Object System.IO.StreamReader($e.Open(), [Text.Encoding]::UTF8)
+    try {
+        $x = New-Object System.Xml.XmlDocument
+        $x.LoadXml($reader.ReadToEnd())
+    } finally { $reader.Dispose() }
+    return ,$x
+}
+
+function Read-XlsxRows {
+    param([string]$Path, [string]$SheetName)
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $nsMain = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+    $nsRel  = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    # Excel で開いたままでも読めるよう、一時フォルダにコピーしてから読む
+    $tmp = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '.xlsx')
+    Copy-Item -LiteralPath $Path -Destination $tmp
+    $zip = [IO.Compression.ZipFile]::OpenRead($tmp)
+    try {
+        $wb = Get-ZipXml $zip 'xl/workbook.xml'
+        $nm = New-Object System.Xml.XmlNamespaceManager($wb.NameTable)
+        $nm.AddNamespace('x', $nsMain)
+        $sheets = @($wb.SelectNodes('//x:sheets/x:sheet', $nm))
+        $sheet = $null
+        foreach ($sh in $sheets) { if ($sh.GetAttribute('name') -eq $SheetName) { $sheet = $sh } }
+        if (-not $sheet) { $sheet = $sheets[0] }
+        $rid = $sheet.GetAttribute('id', $nsRel)
+
+        $rels = Get-ZipXml $zip 'xl/_rels/workbook.xml.rels'
+        $target = ''
+        foreach ($rel in $rels.DocumentElement.ChildNodes) {
+            if ($rel.NodeType -eq 'Element' -and $rel.GetAttribute('Id') -eq $rid) { $target = $rel.GetAttribute('Target') }
+        }
+        if ($target.StartsWith('/')) { $target = $target.TrimStart('/') } else { $target = 'xl/' + $target }
+
+        # 共有文字列（ふりがなは読まない）
+        $strings = New-Object System.Collections.Generic.List[string]
+        $sst = Get-ZipXml $zip 'xl/sharedStrings.xml'
+        if ($sst) {
+            $nm2 = New-Object System.Xml.XmlNamespaceManager($sst.NameTable)
+            $nm2.AddNamespace('x', $nsMain)
+            foreach ($si in $sst.SelectNodes('//x:si', $nm2)) {
+                $strings.Add(((@($si.SelectNodes('./x:t | ./x:r/x:t', $nm2) | ForEach-Object { $_.InnerText })) -join ''))
+            }
+        }
+
+        $sx = Get-ZipXml $zip $target
+        $nm3 = New-Object System.Xml.XmlNamespaceManager($sx.NameTable)
+        $nm3.AddNamespace('x', $nsMain)
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($row in $sx.SelectNodes('//x:sheetData/x:row', $nm3)) {
+            $cells = @{}
+            foreach ($c in $row.SelectNodes('./x:c', $nm3)) {
+                $col = ($c.GetAttribute('r') -replace '\d', '')
+                $t = $c.GetAttribute('t')
+                $v = $c.SelectSingleNode('./x:v', $nm3)
+                $val = ''
+                if ($t -eq 's' -and $v) { $idx = [int]$v.InnerText; if ($idx -lt $strings.Count) { $val = $strings[$idx] } }
+                elseif ($t -eq 'inlineStr') { $val = ((@($c.SelectNodes('./x:is/x:t | ./x:is/x:r/x:t', $nm3) | ForEach-Object { $_.InnerText })) -join '') }
+                elseif ($v) { $val = $v.InnerText }
+                $cells[$col] = [string]$val
+            }
+            $rows.Add($cells)
+        }
+        return ,$rows.ToArray()
+    } finally {
+        $zip.Dispose()
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$script:VendorList = $null
+$script:VendorDomainNames = @{}
+$script:VendorListNote = ''
+function Get-VendorList {
+    if ($null -ne $script:VendorList) { return ,$script:VendorList }
+    $script:VendorList = @()
+    $vl = $Config.VendorList
+    if (-not $vl -or -not [string]$vl.Path) { return ,$script:VendorList }
+    $path = [string]$vl.Path
+    if (-not [IO.Path]::IsPathRooted($path)) { $path = [IO.Path]::GetFullPath((Join-Path $ScriptDir $path)) }
+    if (-not (Test-Path -LiteralPath $path)) { $script:VendorListNote = "業者一覧のファイルが見つかりません（$path）"; return ,$script:VendorList }
+    try {
+        $rows = Read-XlsxRows $path ([string]$vl.Sheet)
+        # 見出しの行（「業者」と書かれた行）を探す
+        $start = -1; $nameCol = ''; $mailCol = ''
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $nc = ''; $mc = ''
+            foreach ($k in @($rows[$i].Keys)) {
+                $v = ([string]$rows[$i][$k]).Trim()
+                if ($v -eq [string]$vl.NameHeader) { $nc = $k }
+                if ($v -eq [string]$vl.EmailHeader) { $mc = $k }
+            }
+            if ($nc) { $start = $i + 1; $nameCol = $nc; $mailCol = $mc; break }
+        }
+        if ($start -lt 0) { $script:VendorListNote = "業者一覧に見出し「$($vl.NameHeader)」が見つかりません"; return ,$script:VendorList }
+        $list = New-Object System.Collections.Generic.List[object]
+        for ($i = $start; $i -lt $rows.Count; $i++) {
+            $r = $rows[$i]
+            $name = ''
+            if ($r.ContainsKey($nameCol)) { $name = ([string]$r[$nameCol]).Trim() }
+            $mails = @()
+            if ($mailCol -and $r.ContainsKey($mailCol)) {
+                $mails = @(([string]$r[$mailCol]) -split '[\s;,、／/]+' | Where-Object { $_ -match '@' } | ForEach-Object { $_.Trim().ToLower() })
+            }
+            if (-not $name -and $mails.Count -eq 0) { continue }
+            $doms = @($mails | ForEach-Object { Get-BaseDomain (Get-AddrDomain $_) } | Where-Object { $_ } | Select-Object -Unique)
+            $list.Add([pscustomobject]@{ Name = $name; Norm = (ConvertTo-MatchText $name); Core = (Get-CompanyCore (ConvertTo-MatchText $name)); Mails = $mails; Domains = $doms })
+            foreach ($d in $doms) {
+                if (-not $script:VendorDomainNames.ContainsKey($d)) { $script:VendorDomainNames[$d] = @{} }
+                $script:VendorDomainNames[$d][(ConvertTo-MatchText $name)] = $name
+            }
+        }
+        $script:VendorList = $list.ToArray()
+    } catch {
+        $script:VendorListNote = "業者一覧を読み込めませんでした（$($_.Exception.Message)）"
+        $script:VendorList = @()
+    }
+    return ,$script:VendorList
+}
+
+function Get-EditDistance {
+    param([string]$A, [string]$B)
+    $n = $A.Length; $m = $B.Length
+    if ($n -eq 0) { return $m }
+    if ($m -eq 0) { return $n }
+    $prev = New-Object int[] ($m + 1)
+    $cur  = New-Object int[] ($m + 1)
+    for ($j = 0; $j -le $m; $j++) { $prev[$j] = $j }
+    for ($i = 1; $i -le $n; $i++) {
+        $cur[0] = $i
+        for ($j = 1; $j -le $m; $j++) {
+            $cost = 1
+            if ($A[$i - 1] -ceq $B[$j - 1]) { $cost = 0 }
+            $cur[$j] = [Math]::Min([Math]::Min($prev[$j] + 1, $cur[$j - 1] + 1), $prev[$j - 1] + $cost)
+        }
+        $tmpArr = $prev; $prev = $cur; $cur = $tmpArr
+    }
+    return $prev[$m]
+}
+# 会社名（株式会社などを除いた部分）が、ほぼ同じか。文字認識の1〜2文字の読み違いを同じとみなす
+function Test-SimilarName {
+    param([string]$A, [string]$B)
+    if (-not $A -or -not $B) { return $false }
+    if ($A -eq $B) { return $true }
+    if ([Math]::Min($A.Length, $B.Length) -ge 4 -and ($A.Contains($B) -or $B.Contains($A))) { return $true }
+    $d = Get-EditDistance $A $B
+    $max = [Math]::Max($A.Length, $B.Length)
+    return (($max -ge 4 -and $d -le 1) -or ($max -ge 8 -and $d -le 2))
+}
+# 差出人のアドレスから、業者一覧の業者を探す（アドレスが一致、または共用でないドメインが一致）
+function Find-VendorBySender {
+    param([string]$SenderAdr)
+    $adr = ([string]$SenderAdr).ToLower().Trim()
+    if (-not $adr) { return $null }
+    $list = Get-VendorList
+    foreach ($v in $list) { if ($v.Mails -contains $adr) { return $v } }
+    $bd = Get-BaseDomain (Get-AddrDomain $adr)
+    if ($bd -and (@($Config.VendorList.SharedDomains) -notcontains $bd) -and $script:VendorDomainNames.ContainsKey($bd) -and $script:VendorDomainNames[$bd].Count -eq 1) {
+        $nm = @($script:VendorDomainNames[$bd].Values)[0]
+        foreach ($v in $list) { if ($v.Name -eq $nm) { return $v } }
+    }
+    return $null
+}
+# ファイル名に付ける会社名を決める
+#   1) 請求書の中に、業者一覧の会社名がそのまま出てくる → 一覧の表記
+#   2) 読み取った会社名が、業者一覧の会社名とほぼ同じ → 一覧の表記（読み違いの修正）
+#   3) 読み取った会社名（業者一覧にない会社）→ 読み取ったまま
+#   4) 読み取れないが、差出人が業者一覧にある → 一覧の表記
+function Resolve-VendorName {
+    param([string]$OcrName, [string]$Text, [string]$SenderAdr)
+    $list = Get-VendorList
+    if ($list.Count -eq 0) { return $OcrName }
+    $t = ConvertTo-MatchText $Text
+    $ocrCore = ''
+    if ($OcrName) { $ocrCore = Get-CompanyCore (ConvertTo-MatchText $OcrName) }
+    $sv = Find-VendorBySender $SenderAdr
+    $hits = @()
+    if ($t) {
+        foreach ($v in $list) {
+            if (-not $v.Core) { continue }
+            $pos = -1
+            if ($v.Core.Length -ge 4) { $pos = $t.IndexOf($v.Core, [StringComparison]::OrdinalIgnoreCase) }
+            elseif ($v.Norm.Length -ge 4 -and $v.Norm -ne $v.Core) { $pos = $t.IndexOf($v.Norm, [StringComparison]::OrdinalIgnoreCase) }   # 短い名前は「株式会社」なども含めて一致するときだけ
+            if ($pos -ge 0) { $hits += [pscustomobject]@{ Pos = $pos; V = $v } }
+        }
+    }
+    if ($hits.Count -gt 0) {
+        $hits = @($hits | Sort-Object Pos)
+        if ($ocrCore) { foreach ($h in $hits) { if (Test-SimilarName $ocrCore $h.V.Core) { return [string]$h.V.Name } } }
+        if ($sv) { foreach ($h in $hits) { if ($h.V.Name -eq $sv.Name) { return [string]$h.V.Name } } }
+        return [string]$hits[0].V.Name
+    }
+    if ($ocrCore) {
+        foreach ($v in $list) { if ($v.Core -and (Test-SimilarName $ocrCore $v.Core)) { return [string]$v.Name } }
+        return $OcrName
+    }
+    if ($sv) { return [string]$sv.Name }
+    return ''
+}
+
+# ---------------------------------------------------------------------------
 # 添付の判定・読み取り結果の記録・リンクの判定
 # ---------------------------------------------------------------------------
 # 文字認識した結果は、ファイルの中身ごとに記録して、次からは読み直さない（system\ocr_cache）
@@ -686,6 +906,8 @@ function Get-MailJudgement {
     $row.StoreID  = $MailStore
     $htmlBody = ''
     try { $htmlBody = [string]$Mail.HTMLBody } catch { }
+    $senderAdr = ''
+    try { $senderAdr = Get-SenderSmtp $Mail } catch { }
     $textHasWeak   = Test-ContainsAny "$subject`n$body" $Flow.Keyword1
     $textHasStrong = Test-ContainsAny "$subject`n$body" $Flow.Keyword2
 
@@ -772,6 +994,8 @@ function Get-MailJudgement {
                 try { $a.Date = Find-InvoiceDate $text $Received } catch { }
                 try { $a.Company = Find-IssuerCompany $text } catch { }
             }
+            # 業者一覧にある会社なら、一覧の表記にそろえる（読み取れない添付は、差出人が一覧にあればその会社名）
+            try { $a.Company = Resolve-VendorName ([string]$a.Company) ([string]$text) $senderAdr } catch { }
         }
         $strong = @($attObjs | Where-Object { $_.Level -eq 'strong' })
         $weak   = @($attObjs | Where-Object { $_.Level -eq 'weak' })
@@ -1198,6 +1422,8 @@ else {
     Write-Host "  一覧に出していない    : $hidden 件（関係なさそうなメール）"
     if ($script:OcrCount -gt 0) { Write-Host "（今回、新しく文字認識した添付 : $($script:OcrCount) 件）" }
     if ($script:OcrMissing) { Write-Host ("※ 文字認識が使えないため、添付の中身は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
+    if ($script:VendorListNote) { Write-Host ("※ " + $script:VendorListNote + "（会社名は、読み取ったままの表記で付けます）") -ForegroundColor Yellow }
+    elseif ($null -ne $script:VendorList) { Write-Host "業者一覧                : $(@($script:VendorList).Count) 件を読み込み（ファイル名の会社名を、一覧の表記にそろえます）" }
     if ($fatal) { Write-Host "※ $fatal" -ForegroundColor Red }
     Write-Host ''
     Write-Host "コピー先（Outlook）     : $copyLabel\○月分"
