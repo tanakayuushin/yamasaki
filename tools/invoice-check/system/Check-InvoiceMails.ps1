@@ -414,6 +414,106 @@ function Find-LinkFileByName {
 # ---------------------------------------------------------------------------
 # 振込先口座の変更の検出：格納済みの過去の請求書（文字認識の記録）と、今回の請求書の口座を比べる
 # ---------------------------------------------------------------------------
+# --- 口座が違うと分かったとき、これまでの口座で届いていたメールを探してリンクする ---
+$script:MailIndex = $null      # 過去の添付付きメールの一覧（必要になったときに1回だけ作る）
+$script:RowLinks = @{}         # メール(EntryID) → 関連メールへのリンクの一覧
+$script:ReverseLinks = New-Object System.Collections.Generic.List[object]   # 相手のメール側にも貼るリンク
+function Get-MailIndex {
+    param($Sources, [datetime]$From)
+    if ($null -ne $script:MailIndex) { return ,$script:MailIndex }
+    Write-Host '  口座の違うメールを探すため、過去のメールの一覧を読み込み中...'
+    $list = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    $f = "[ReceivedTime] >= '" + $From.ToString('g') + "'"
+    foreach ($src in @($Sources)) {
+        try { $its = $src.Folder.Items.Restrict($f) } catch { $its = $src.Folder.Items }
+        $newFirst = $false
+        try { $its.Sort('[ReceivedTime]', $true); $newFirst = $true } catch { }
+        foreach ($it in $its) {
+            $stop = $false
+            try {
+                if ($it.Class -eq 43) {
+                    $rt = [datetime]$it.ReceivedTime
+                    if ($rt -lt $From) { $stop = $newFirst }
+                    elseif ([int]$it.Attachments.Count -gt 0) {
+                        $adr = ([string]$it.SenderEmailAddress).ToLower()
+                        $sub = [string]$it.Subject
+                        $key = $adr + '|' + $rt.ToString('yyyy/MM/dd HH:mm') + '|' + $sub
+                        if (-not $seen.ContainsKey($key)) {
+                            $seen[$key] = $true
+                            $store = ''
+                            try { $par = $it.Parent; $store = [string]$par.StoreID; [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($par) } catch { }
+                            $list.Add([pscustomobject]@{ Key = $key; EntryID = [string]$it.EntryID; StoreID = $store; Adr = $adr; Name = [string]$it.SenderName; Subject = $sub; Received = $rt })
+                        }
+                    }
+                }
+            } catch { if (Test-OutlookDisconnected $_) { throw } }
+            finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($it) } catch { } }
+            if ($stop) { break }
+        }
+    }
+    $script:MailIndex = $list.ToArray()
+    return ,$script:MailIndex
+}
+
+# 同じ業者から前に届いたメールのうち、添付に「これまでの口座（今回と違う口座）」が載っているもの（新しい順に最大3通）
+function Find-OtherAccountMails {
+    param($Namespace, $Index, [string]$CurAdr, [datetime]$Received, [string[]]$NameKeys, [string[]]$CurAccounts, [string[]]$KnownAccounts)
+    $adrs = @(([string]$CurAdr).ToLower())
+    foreach ($v in (Get-VendorList)) { if ($v.Core -and ($NameKeys -contains $v.Core)) { $adrs += @($v.Mails) } }
+    $adrs = @($adrs | Where-Object { $_ } | Select-Object -Unique)
+    $shared = @($Config.VendorList.SharedDomains)
+    $doms = @($adrs | ForEach-Object { Get-BaseDomain (Get-AddrDomain $_) } | Where-Object { $_ -and ($shared -notcontains $_) } | Select-Object -Unique)
+    $keys = @($NameKeys | Where-Object { $_ -and $_.Length -ge 3 })
+    $limit = $Received.AddMinutes(-1)
+    $cands = @()
+    foreach ($e in @($Index)) {
+        if ($e.Received -ge $limit) { continue }
+        $hit = ($adrs -contains $e.Adr)
+        if (-not $hit -and $doms.Count -gt 0) { $hit = ($doms -contains (Get-BaseDomain (Get-AddrDomain $e.Adr))) }
+        if (-not $hit -and $keys.Count -gt 0) { $hit = (Test-ContainsAny (ConvertTo-MatchText ($e.Name + ' ' + $e.Subject)) $keys) }
+        if ($hit) { $cands += $e }
+    }
+    $cands = @($cands | Sort-Object Received -Descending | Select-Object -First 8)
+    $found = @()
+    foreach ($c in $cands) {
+        if ($found.Count -ge 3) { break }
+        $item = $null
+        try {
+            if ($c.StoreID) { $item = $Namespace.GetItemFromID($c.EntryID, $c.StoreID) } else { $item = $Namespace.GetItemFromID($c.EntryID) }
+            $accts = @(); $n = 0
+            foreach ($att in $item.Attachments) {
+                if ($n -ge 3) { break }
+                if ($att.Type -ne 1) { continue }
+                $name = [string]$att.FileName
+                $ext  = [IO.Path]::GetExtension($name).ToLower()
+                $kind = ''
+                if ($ext -eq '.pdf') { $kind = 'PDF' }
+                elseif ($ImageExts -contains $ext) { if ([double]$att.Size -ge [double]$Det.MinImageBytes) { $kind = '画像' } }
+                elseif ($OfficeExts -contains $ext) { $kind = 'Excel等' }
+                if (-not $kind) { continue }
+                if ([double]$att.Size -gt [double]$Insp.MaxFileMB * 1MB) { continue }
+                $n++
+                $ao = [pscustomobject]@{ Att = $att; Name = $name; Kind = $kind; Temp = ''; IsInvoice = $false }
+                $fi = Get-AttachmentFinding $ao ($c.Received)
+                if ($fi.Feat) { $accts += @((ConvertFrom-Features $fi.Feat).Accounts) }
+            }
+            $accts = @($accts | Where-Object { $_ } | Select-Object -Unique)
+            $sameAsNow = @($accts | Where-Object { $CurAccounts -contains $_ }).Count
+            $sameAsOld = @($accts | Where-Object { $KnownAccounts -contains $_ }).Count
+            if ($accts.Count -gt 0 -and $sameAsNow -eq 0 -and $sameAsOld -gt 0) { $found += $c }
+        } catch { if (Test-OutlookDisconnected $_) { throw } }
+        finally { if ($item) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($item) } catch { } } }
+    }
+    return $found
+}
+function Get-MailLabel {
+    param([datetime]$Received, [string]$Subject)
+    $sub = [string]$Subject
+    if ($sub.Length -gt 40) { $sub = $sub.Substring(0, 40) + '…' }
+    return ($Received.ToString('yyyy/MM/dd') + ' ' + $sub)
+}
+
 $script:StoredIndex = @{}          # 格納場所のPDF → 読み取った内容
 $script:StoredIndexLoaded = $false
 $script:NormNames = @{}
@@ -492,7 +592,7 @@ function Test-AccountChange {
     if ($hist.Count -eq 0) { $hist = $byName; $how = '会社名' }
     $now = (@($Cur.AccountTexts | Where-Object { $_ }) -join '、')
     if (-not $now) { $now = ($Cur.Accounts -join '、') }
-    $res = [pscustomobject]@{ Status = 'nohistory'; Now = $now; Before = ''; Count = $hist.Count; How = $how }
+    $res = [pscustomobject]@{ Status = 'nohistory'; Now = $now; Before = ''; Count = $hist.Count; How = $how; KnownNumbers = @(); BeforeFile = '' }
     if ($hist.Count -eq 0) { return $res }
     $known = @{}
     foreach ($e in $hist) {
@@ -505,6 +605,9 @@ function Test-AccountChange {
         }
     }
     $res.Before = (@($known.Values | Select-Object -First 3) -join '、')
+    $res.KnownNumbers = @($known.Keys)
+    $newest = @($hist | Sort-Object { $_.File.LastWriteTime } -Descending) | Select-Object -First 1
+    if ($newest) { $res.BeforeFile = [string]$newest.File.FullName }
     $common = @($Cur.Accounts | Where-Object { $known.ContainsKey($_) })
     $new    = @($Cur.Accounts | Where-Object { -not $known.ContainsKey($_) })
     if ($common.Count -gt 0 -and $new.Count -eq 0) { $res.Status = 'same' }
@@ -1257,7 +1360,7 @@ function Test-OutlookDisconnected {
 # 一覧の列
 # ---------------------------------------------------------------------------
 $Columns = @('結果', 'やること', '受信日時', '請求月', '取引先', '業者一覧', '件名', '差出人', '差出人アドレス', '対応段階', '確認者', '不備', '特定案件',
-             '種別', '検出根拠', '確認する点', '振込先口座', 'コピー', 'コピー先', '格納', '格納ファイル', '探したフォルダ', '返信',
+             '種別', '検出根拠', '確認する点', '関連メール', '振込先口座', 'コピー', 'コピー先', '格納', '格納ファイル', '探したフォルダ', '返信',
              'コピー先フラグ', 'コピー元フラグ', '添付ファイル', 'リンク先', '備考', 'Outlookフォルダ', 'EntryID', 'StoreID')
 function New-Row {
     $r = [ordered]@{}
@@ -1681,7 +1784,7 @@ try {
                     }
 
                     # --- 振込先口座（これまでの請求書と同じか） ---
-                    $acctText = ''; $acctChanged = $false
+                    $acctText = ''; $acctChanged = $false; $relText = ''
                     if ($Config.AccountCheck.Enabled -and $Insp.Enabled) {
                         $cur = [pscustomobject]@{ Regs = @(); Amount = [long]0; Date = ''; Vendors = @(); Accounts = @(); AccountTexts = @() }
                         $featList = @()
@@ -1728,6 +1831,23 @@ try {
                                     $acctChanged = $true
                                     $acctText = "確認が必要：これまでの請求書と違う口座（今回：$($ac.Now) ／ これまで：$($ac.Before)）。過去の請求書 $($ac.Count) 件と比較（$($ac.How)で照合）"
                                     $warn += "振込先口座がこれまでの請求書と違う（今回：$($ac.Now) ／ これまで：$($ac.Before)）"
+                                    if ($ac.BeforeFile) { $acctText += "。これまでの口座の請求書（格納済み）：$($ac.BeforeFile)" }
+                                    # これまでの口座で届いていたメールを探して、お互いにリンクする
+                                    try {
+                                        $mi = Get-MailIndex $sources ($since.AddMonths(0 - ([int]$Config.AccountCheck.HistoryMonths + 1)))
+                                        $others = @(Find-OtherAccountMails $ns $mi $senderAdr $received $nameKeys $cur.Accounts $ac.KnownNumbers)
+                                        $myId = [string]$mail.EntryID
+                                        foreach ($om in $others) {
+                                            if (-not $script:RowLinks.ContainsKey($myId)) { $script:RowLinks[$myId] = @() }
+                                            $script:RowLinks[$myId] += [pscustomobject]@{ EntryID = $om.EntryID; StoreID = $om.StoreID; Label = (Get-MailLabel $om.Received $om.Subject) }
+                                            $script:ReverseLinks.Add([pscustomobject]@{ Key = $om.Key; EntryID = $myId; StoreID = $mailStore; Label = (Get-MailLabel $received $subject) })
+                                        }
+                                        if ($others.Count -gt 0) { $relText = '口座の違うメール（これまでの口座）：' + ((@($others | ForEach-Object { Get-MailLabel $_.Received $_.Subject })) -join ' / ') }
+                                        else { $relText = 'これまでの口座で届いたメールは見つかりませんでした' }
+                                    } catch {
+                                        if (Test-OutlookDisconnected $_) { throw }
+                                        $relText = "口座の違うメールを探せませんでした（$($_.Exception.Message)）"
+                                    }
                                 }
                                 elseif ($ac.Status -eq 'near') { $acctText = "口座番号が1文字だけ違う（文字認識の読み違いかもしれません。念のため請求書を確認）。今回：$($ac.Now) ／ これまで：$($ac.Before)" }
                                 elseif ($ac.Status -eq 'added') { $acctText = "これまでの口座に加えて、初めての口座も載っている（参考）。今回：$($ac.Now) ／ これまで：$($ac.Before)" }
@@ -1792,6 +1912,7 @@ try {
                     $row['検出根拠']       = ($reasons -join ' / ')
                     $row['確認する点']           = ($warn -join ' / ')
                     $row['振込先口座']     = $acctText
+                    $row['関連メール']     = $relText
                     $row['コピー']         = $copyJudge
                     if ($copy) { $row['コピー先'] = $copy.FolderPath }
                     $row['格納']           = $storeJudge
@@ -1873,6 +1994,22 @@ $Groups = [ordered]@{
     '対応待ち' = @{ Rank = 4; Css = 'g-wait';  Desc = '1人目・2人目の確認待ち（いつもどおり対応）' }
     'OK'       = @{ Rank = 5; Css = 'g-ok';    Desc = '2人の確認が済み、すべて揃っている' }
     '対象外'   = @{ Rank = 6; Css = 'g-skip';  Desc = '分類項目「対象外」が付いている' }
+}
+# 口座の違う相手のメールが今回の一覧にあれば、そちらにも「確認する点」とリンクを付ける
+foreach ($rl in $script:ReverseLinks) {
+    foreach ($row in $results) {
+        $rowKey = ([string]$row.差出人アドレス).ToLower() + '|' + [string]$row.受信日時 + '|' + [string]$row.件名
+        if ($rowKey -ne $rl.Key) { continue }
+        $rid = [string]$row.EntryID
+        if (-not $rid) { continue }
+        if (-not $script:RowLinks.ContainsKey($rid)) { $script:RowLinks[$rid] = @() }
+        if (@($script:RowLinks[$rid] | Where-Object { $_.EntryID -eq $rl.EntryID }).Count -gt 0) { continue }
+        $script:RowLinks[$rid] += [pscustomobject]@{ EntryID = $rl.EntryID; StoreID = $rl.StoreID; Label = $rl.Label }
+        $point = '同じ業者から、振込先口座の違う請求書が別のメールで届いている'
+        if (([string]$row.確認する点).IndexOf($point) -lt 0) { $row.確認する点 = Join-Notes @([string]$row.確認する点, $point) }
+        $row.関連メール = Join-Notes @([string]$row.関連メール, ('口座の違うメール：' + $rl.Label))
+        if (@('対象外', 'エラー') -notcontains [string]$row.結果) { $row.結果 = '確認が必要' }
+    }
 }
 $sorted = @($results | Sort-Object @{ Expression = { $Groups[[string]$_.結果].Rank } }, @{ Expression = { $_.受信日時 }; Descending = $true })
 
@@ -2003,6 +2140,18 @@ foreach ($r in $sorted) {
     [void]$sb.Append("</div><h3>$(ConvertTo-HtmlText $r.取引先)</h3><p class=""subject"">$(ConvertTo-HtmlText $r.件名)$openLink</p>")
     if ($r.やること) { [void]$sb.Append("<p class=""todo"">やること：$(ConvertTo-HtmlText $r.やること)</p>") }
     if ($r.確認する点) { [void]$sb.Append("<p class=""caution"">確認する点：$(ConvertTo-HtmlText $r.確認する点)</p>") }
+    $rid = [string]$r.EntryID
+    if ($rid -and $script:RowLinks.ContainsKey($rid)) {
+        $linkHtml = ''
+        foreach ($lk in @($script:RowLinks[$rid])) {
+            if ([string]$lk.EntryID -notmatch '^[0-9A-Fa-f]{20,}$') { continue }
+            $lhref = 'invoicecheck-mail:' + [string]$lk.EntryID
+            if ([string]$lk.StoreID -match '^[0-9A-Fa-f]{20,}$') { $lhref += '?store=' + [string]$lk.StoreID }
+            $linkHtml += " <a class=""open"" href=""$(ConvertTo-HtmlText $lhref)"">$(ConvertTo-HtmlText $lk.Label)</a>"
+        }
+        if ($linkHtml) { [void]$sb.Append("<p class=""caution"">口座の違うメール：$linkHtml</p>") }
+    }
+    elseif ($r.関連メール) { [void]$sb.Append("<p class=""caution"" style=""font-weight:400"">$(ConvertTo-HtmlText $r.関連メール)</p>") }
     if ($g -ne '対象外' -and $g -ne 'エラー') {
         [void]$sb.Append('<div class="chips">')
         [void]$sb.Append((New-Chip 'コピー' $r.コピー (Get-ChipState 'copy' $r.コピー $r.対応段階)))
