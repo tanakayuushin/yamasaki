@@ -6,10 +6,12 @@
       "受信トレイ"
     ],
     "MonthsBack": 1,
+    "CopyMailbox": "",
     "CopyRoot": "受信トレイ\\99.テスト",
     "CopyFolderName": "{M}月分",
     "ExcludeRoots": [],
     "MarkCategory": "請求書コピー済",
+    "MarkOriginal": true,
     "SkipCategories": [
       "対象外"
     ]

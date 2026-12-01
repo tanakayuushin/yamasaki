@@ -430,6 +430,24 @@ Write-Host 'Outlook に接続しています...（終わるまで Outlook を閉
 $outlook = New-Object -ComObject Outlook.Application
 $ns      = $outlook.GetNamespace('MAPI')
 $mailbox = [string]$Olk.Mailbox
+# コピー先のある場所。CopyMailbox が空なら、調べるメールボックスと同じ。
+# テスト用の Outlook データファイル（このPCだけにあるもの）の名前を入れると、そこへコピーする
+$copyMailbox = [string]$Olk.CopyMailbox
+if (-not $copyMailbox) { $copyMailbox = $mailbox }
+if ([string]$Olk.CopyMailbox) {
+    $storeOk = $false
+    try { if ($ns.Folders.Item($copyMailbox)) { $storeOk = $true } } catch { }
+    if (-not $storeOk) {
+        Write-Host "コピー先の「$copyMailbox」が Outlook に見つかりません。" -ForegroundColor Red
+        Write-Host 'Outlook の左側に、その名前のデータファイルが表示されているか確認してください。何も変更せずに終了します。' -ForegroundColor Red
+        exit 1
+    }
+}
+# しるしの分類項目を、コピー元（受信トレイ側の本物のメール）にも付けるか。false ならコピー先にだけ付ける
+$markOriginal = $true
+if ($null -ne $Olk.MarkOriginal) { $markOriginal = [bool]$Olk.MarkOriginal }
+$copyLabel = [string]$Olk.CopyRoot
+if ([string]$Olk.CopyMailbox) { $copyLabel = $copyMailbox + '\' + [string]$Olk.CopyRoot }
 
 $months = [int]$Olk.MonthsBack
 if ($months -le 0) { $months = 1 }
@@ -466,15 +484,17 @@ $ocrOk = $true
 try {
     # --- 調べない場所（コピー先や、人がコピーした控えのフォルダ） ---
     $excludePaths = @()
-    foreach ($p in (@($Olk.ExcludeRoots) + @([string]$Olk.CopyRoot))) {
+    foreach ($p in @($Olk.ExcludeRoots)) {
         if (-not $p) { continue }
         $ef = Get-OutlookFolderByPath $ns $mailbox ([string]$p) $false
         if ($ef) { $excludePaths += [string]$ef.FolderPath }
     }
+    $ef = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $false
+    if ($ef) { $excludePaths += [string]$ef.FolderPath }
 
     # --- コピー先にすでにあるメール（二重にコピーしないため） ---
     $copied = @{}
-    $copyRoot = Get-OutlookFolderByPath $ns $mailbox ([string]$Olk.CopyRoot) $false
+    $copyRoot = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $false
     if ($copyRoot) {
         $cf = "[ReceivedTime] >= '" + $since.AddDays(-1).ToString('g') + "'"
         foreach ($folder in (Get-AllFolders $copyRoot $true)) {
@@ -567,6 +587,11 @@ try {
                     $row.判定 = 'スキップ'; $row.理由 = "処理済み（分類「$markCategory」あり）"
                     $rows.Add($row); continue
                 }
+                $row.MessageId = Get-MessageId $mail
+                if (-not $markOriginal -and $copied.ContainsKey($row.MessageId)) {
+                    $row.判定 = 'スキップ'; $row.理由 = "処理済み（コピー先の「$($copied[$row.MessageId])」にあり）"
+                    $rows.Add($row); continue
+                }
                 $skipCat = @($cats | Where-Object { @($Olk.SkipCategories) -contains $_ }) | Select-Object -First 1
                 if ($skipCat) {
                     $row.判定 = 'スキップ'; $row.理由 = "分類「$skipCat」あり"
@@ -616,11 +641,10 @@ try {
                 $yearName  = ([string]$Sto.YearFolder).Replace('{yyyy}', $invDate.ToString('yyyy'))
                 $monthName = ([string]$Sto.MonthFolder).Replace('{M}', [string]$invDate.Month).Replace('{MM}', $invDate.ToString('MM'))
                 $row.DestDir = Join-Path (Join-Path $storageRoot $yearName) $monthName
-                $row.MessageId = Get-MessageId $mail
                 $row.CopyExists = $copied.ContainsKey($row.MessageId)
                 $row.Files = @($attObjs | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Temp = $_.Temp } })
 
-                $row.コピー先 = ([string]$Olk.CopyRoot) + '\' + $row.CopyFolderName
+                $row.コピー先 = $copyLabel + '\' + $row.CopyFolderName
                 if ($row.CopyExists) { $row.コピー先 += '（コピー済み）' }
                 $row.格納先 = $row.DestDir
                 $row.判定 = '処理する'
@@ -678,9 +702,9 @@ Write-Host "  対象外                : $(@($sorted | Where-Object { $_.判定 
 if (-not $ocrOk) { Write-Host ("※ 文字認識が使えないため、添付の中の「請求書」と日付は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
 if ($fatal) { Write-Host "※ $fatal" -ForegroundColor Red }
 Write-Host ''
-Write-Host "コピー先（Outlook）     : $($Olk.CopyRoot)\○月分"
+Write-Host "コピー先（Outlook）     : $copyLabel\○月分"
 Write-Host "格納先（フォルダ）      : $storageRoot\<年>\<月>"
-Write-Host "付ける分類項目          : $markCategory"
+if ($markOriginal) { Write-Host "付ける分類項目          : $markCategory（コピー元とコピー先）" } else { Write-Host "付ける分類項目          : $markCategory（コピー先だけ）" }
 Write-Host "予定の一覧              : $htmlPath"
 try { Start-Process -FilePath $htmlPath } catch { }
 
@@ -701,7 +725,7 @@ else {
         # -------------------------------------------------------------------
         # 3. 実行（コピー → 格納 → 分類項目）
         # -------------------------------------------------------------------
-        $copyRoot = Get-OutlookFolderByPath $ns $mailbox ([string]$Olk.CopyRoot) $true
+        $copyRoot = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $true
         if ($markCategory) { try { if (-not $ns.Categories.Item($markCategory)) { [void]$ns.Categories.Add($markCategory) } } catch { try { [void]$ns.Categories.Add($markCategory) } catch { } } }
         $i = 0
         foreach ($row in $todo) {
@@ -735,9 +759,9 @@ else {
 
                 # しるしの分類項目（コピー元とコピー先）
                 if ($markCategory) {
-                    Add-MailCategory $mail $markCategory
+                    if ($markOriginal) { Add-MailCategory $mail $markCategory }
                     if ($copyItem) { Add-MailCategory $copyItem $markCategory }
-                    $did += '分類'
+                    if ($markOriginal) { $did += '分類' } elseif ($copyItem) { $did += '分類（コピー先だけ）' }
                 }
                 $row.結果 = '完了（' + ($did -join '、') + '）'
             }

@@ -20,7 +20,10 @@
 
 ## 設定（`system\config.json`。`config.sample.json` をコピーして作る。Git では管理しない）
 - `Outlook.SearchFolderName` … 調べる検索フォルダーの名前。空なら `Folders`（受信トレイ）
-- `Outlook.CopyRoot` … メールのコピー先の親フォルダ。テスト中はテスト用のフォルダにする
+- `Outlook.CopyMailbox` … コピー先のあるメールボックス／データファイルの名前（Outlook の左側に出る名前）。空なら、調べるメールボックスと同じ。
+  テスト中は、このPCだけにある Outlook データファイル（.pst）の名前を入れると、会社のメールボックスにコピーを作らずに試せる。見つからなければ何もせず終了する
+- `Outlook.CopyRoot` … コピー先の親フォルダ（`CopyMailbox` の中の道順）。なければ作る
+- `Outlook.MarkOriginal` … しるしの分類項目をコピー元にも付けるか。false ならコピー先にだけ付け、処理済みかどうかはコピー先にあるかで判断する
 - `Storage.Root` … 添付の格納先。相対パスは `system` フォルダからの位置
 
 ## 結果
