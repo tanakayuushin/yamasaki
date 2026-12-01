@@ -6,6 +6,8 @@
 ## フロー
 1. 件名か本文に `Flow.Keyword1`（請求）がある
 2. PDF か画像の添付がある（本文に埋め込まれた画像・`MinImageBytes` 未満の画像は除く）
+   - ZIP の添付は、中の PDF・画像だけを一時フォルダに取り出して同じように扱う（1つの ZIP につき `MaxZipEntries` 個まで、ZIP は `MaxZipMB` まで。ZIP の中の ZIP は見ない）
+   - パスワード付き・開けない・大きすぎる ZIP があるメールは「手作業で確認」として一覧に出し、コピー・格納・分類はしない
 3. 本文か、添付の中（Windows 標準の文字認識。PDF は `MaxPdfPages` ページまで）に `Flow.Keyword2`（請求書）がある
 4. 請求メール処理
    - メールを `Outlook.CopyRoot` の「`CopyFolderName`」（例：11月分）へコピー（なければフォルダを作る。同じメールがすでにあればコピーしない）

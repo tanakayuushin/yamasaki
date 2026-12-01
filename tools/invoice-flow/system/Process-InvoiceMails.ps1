@@ -6,7 +6,7 @@
   フロー：
     過去1か月のメールを1通ずつ見る
       ① 件名か本文に「請求」がある？                      いいえ → 次のメール
-      ② PDF か画像の添付がある？                            いいえ → 次のメール
+      ② PDF か画像の添付がある？（ZIP の中の PDF・画像も含む）  いいえ → 次のメール
       ③ 本文か、添付の中（文字認識）に「請求書」がある？    いいえ → 次のメール
       → 請求メール処理
            ・メールをコピー先の「○月分」フォルダへコピー
@@ -363,6 +363,71 @@ function Get-FreeFilePath {
     return $path
 }
 
+# ZIP がパスワード付き（暗号化）かどうか。ZIP の目次を読み、暗号化の印が付いたファイルがあれば真
+function Test-ZipEncrypted {
+    param([string]$Path)
+    $b = [IO.File]::ReadAllBytes($Path)
+    $eocd = -1
+    for ($i = $b.Length - 22; $i -ge [Math]::Max(0, $b.Length - 66000); $i--) {
+        if ($b[$i] -eq 0x50 -and $b[$i + 1] -eq 0x4B -and $b[$i + 2] -eq 5 -and $b[$i + 3] -eq 6) { $eocd = $i; break }
+    }
+    if ($eocd -lt 0) { throw 'ZIPの形式を読めません' }
+    $count = [int][BitConverter]::ToUInt16($b, $eocd + 10)
+    $pos   = [int][BitConverter]::ToUInt32($b, $eocd + 16)
+    for ($k = 0; $k -lt $count; $k++) {
+        if ($pos + 46 -gt $b.Length) { break }
+        if (-not ($b[$pos] -eq 0x50 -and $b[$pos + 1] -eq 0x4B -and $b[$pos + 2] -eq 1 -and $b[$pos + 3] -eq 2)) { break }
+        $flags = [int][BitConverter]::ToUInt16($b, $pos + 8)
+        if (($flags -band 1) -eq 1) { return $true }
+        $pos += 46 + [int][BitConverter]::ToUInt16($b, $pos + 28) + [int][BitConverter]::ToUInt16($b, $pos + 30) + [int][BitConverter]::ToUInt16($b, $pos + 32)
+    }
+    return $false
+}
+
+# ZIP の中の PDF・画像だけを一時フォルダへ取り出す（ほかの種類は取り出さない。開いたり実行したりはしない）
+function Expand-ZipAttachment {
+    param([string]$ZipPath, [string]$ZipName)
+    $res = [pscustomobject]@{ Files = @(); Encrypted = $false; Error = '' }
+    try {
+        $res.Encrypted = Test-ZipEncrypted $ZipPath
+        if ($res.Encrypted) { return $res }
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::Open($ZipPath, [IO.Compression.ZipArchiveMode]::Read, [Text.Encoding]::GetEncoding(932))
+        try {
+            $limit = [long]([double]$Flow.MaxFileMB * 1MB)
+            $n = 0
+            foreach ($e in $zip.Entries) {
+                if ($n -ge [int]$Flow.MaxZipEntries) { break }
+                $inner = [IO.Path]::GetFileName([string]$e.FullName)   # フォルダの部分は使わない
+                if (-not $inner) { continue }
+                $ext = [IO.Path]::GetExtension($inner).ToLower()
+                $kind = ''
+                if ($ext -eq '.pdf') { $kind = 'PDF' }
+                elseif ($ImageExts -contains $ext) { if ([long]$e.Length -ge [long]$Flow.MinImageBytes) { $kind = '画像' } }
+                if (-not $kind) { continue }
+                if ([long]$e.Length -gt $limit) { continue }
+                $out = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '_' + (Get-SafeFileName $inner))
+                $ok = $true
+                $total = [long]0
+                $zin = $e.Open()
+                $fs = [IO.File]::Create($out)
+                try {
+                    $buf = New-Object byte[] 81920
+                    while (($r = $zin.Read($buf, 0, $buf.Length)) -gt 0) {
+                        $total += $r
+                        if ($total -gt $limit) { $ok = $false; break }   # 取り出すと大きくなりすぎるものは止める
+                        $fs.Write($buf, 0, $r)
+                    }
+                } finally { $fs.Dispose(); $zin.Dispose() }
+                if (-not $ok) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue; continue }
+                $n++
+                $res.Files += [pscustomobject]@{ Att = $null; Name = $inner; Kind = $kind; Temp = $out; Size = [double]$total; From = $ZipName; HasWord = $false; Date = $null }
+            }
+        } finally { $zip.Dispose() }
+    } catch { $res.Error = [string]$_.Exception.Message }
+    return $res
+}
+
 function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEncode([string]$s) }
 
 # 一覧を HTML と CSV に書き出す
@@ -384,6 +449,7 @@ th,td{border:1px solid #dde1e7;padding:6px 8px;text-align:left;vertical-align:to
 th{background:#eef1f5;white-space:nowrap}
 tr.do td:first-child{background:#e3f2e5;font-weight:700}
 tr.skip td:first-child{background:#fff4d6}
+tr.manual td:first-child{background:#ffd9b3;font-weight:700}
 tr.out td{color:#7a808c}
 .ok{color:#2e7d32;font-weight:700}.ng{color:#c62828;font-weight:700}
 </style></head><body>
@@ -393,7 +459,7 @@ tr.out td{color:#7a808c}
     [void]$sb.Append('</tr>')
     foreach ($r in $Rows) {
         $cls = 'out'
-        if ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
+        if ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -eq '手作業で確認') { $cls = 'manual' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
         [void]$sb.Append("<tr class=""$cls"">")
         foreach ($c in $cols) {
             $v = [string]$r.$c
@@ -568,6 +634,7 @@ try {
                 # ② PDF か画像の添付がある？（本文に埋め込まれた画像や小さい画像は数えない）
                 $htmlBody = ''
                 try { $htmlBody = [string]$mail.HTMLBody } catch { }
+                $zipNotes = @()   # 中を確認できなかった ZIP（パスワード付きなど）
                 foreach ($att in $mail.Attachments) {
                     if ($att.Type -ne 1) { continue }
                     $name = [string]$att.FileName
@@ -578,12 +645,23 @@ try {
                         if (Test-InlineAttachment $att $htmlBody) { continue }
                         $kind = '画像'
                     }
+                    elseif ($ext -eq '.zip') {
+                        # ZIP は中の PDF・画像を取り出して、ふつうの添付と同じように扱う
+                        if ([double]$att.Size -gt [double]$Flow.MaxZipMB * 1MB) { $zipNotes += "$name（大きすぎるため未確認）"; continue }
+                        $ztmp = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '.zip')
+                        $att.SaveAsFile($ztmp)
+                        $zr = Expand-ZipAttachment $ztmp $name
+                        if ($zr.Encrypted) { $zipNotes += "$name（パスワード付き）" }
+                        elseif ($zr.Error) { $zipNotes += "$name（開けませんでした）" }
+                        else { $attObjs += @($zr.Files) }
+                        continue
+                    }
                     else { continue }
-                    $attObjs += [pscustomobject]@{ Att = $att; Name = $name; Kind = $kind; Temp = ''; HasWord = $false; Date = $null }
+                    $attObjs += [pscustomobject]@{ Att = $att; Name = $name; Kind = $kind; Temp = ''; Size = [double]$att.Size; From = ''; HasWord = $false; Date = $null }
                 }
-                $row.添付ファイル = (@($attObjs | ForEach-Object { $_.Name }) -join ' / ')
-                if ($attObjs.Count -eq 0) {
-                    $row.判定 = '対象外'; $row.理由 = '② PDF・画像の添付がない'
+                $row.添付ファイル = (@(@($attObjs | ForEach-Object { if ($_.From) { "$($_.Name)（$($_.From) の中）" } else { $_.Name } }) + $zipNotes) -join ' / ')
+                if ($attObjs.Count -eq 0 -and $zipNotes.Count -eq 0) {
+                    $row.判定 = '対象外'; $row.理由 = '② PDF・画像の添付がない（ZIPの中も含む）'
                     $rows.Add($row); continue
                 }
 
@@ -612,16 +690,24 @@ try {
                     $rows.Add($row); continue
                 }
 
+                # 中を確認できない ZIP（パスワード付きなど）があるメールは、自動では処理しない
+                if ($zipNotes.Count -gt 0) {
+                    $row.判定 = '手作業で確認'; $row.理由 = 'ZIPの中を確認できません：' + ($zipNotes -join '、')
+                    $rows.Add($row); continue
+                }
+
                 # ③ 本文か、添付の中に「請求書」がある？（添付は文字認識で読む。日付もここで読む）
                 $bodyHas = Test-ContainsAny $body $Flow.Keyword2
                 $key2 = @($Flow.Keyword2 | ForEach-Object { ConvertTo-MatchText ([string]$_) } | Where-Object { $_ })
                 $read = 0
                 foreach ($a in $attObjs) {
-                    $tmp = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '_' + (Get-SafeFileName $a.Name))
-                    $a.Att.SaveAsFile($tmp)
-                    $a.Temp = $tmp
+                    if (-not $a.Temp) {   # ZIP から取り出したものは、すでに一時フォルダにある
+                        $a.Temp = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '_' + (Get-SafeFileName $a.Name))
+                        $a.Att.SaveAsFile($a.Temp)
+                    }
+                    $tmp = $a.Temp
                     if ($read -ge [int]$Flow.MaxAttachmentsToRead) { continue }
-                    if ([double]$a.Att.Size -gt [double]$Flow.MaxFileMB * 1MB) { continue }
+                    if ([double]$a.Size -gt [double]$Flow.MaxFileMB * 1MB) { continue }
                     if (-not (Initialize-Ocr)) { $ocrOk = $false; continue }
                     $read++
                     try {
@@ -690,7 +776,7 @@ $stamp    = (Get-Date).ToString('yyyyMMdd_HHmmss')
 $htmlPath = Join-Path $logDir ("請求メール処理_$stamp.html")
 $csvPath  = Join-Path $logDir ("請求メール処理_$stamp.csv")
 
-$order  = @{ '処理する' = 0; 'スキップ' = 1; '対象外' = 2 }
+$order  = @{ '処理する' = 0; '手作業で確認' = 1; 'スキップ' = 2; '対象外' = 3 }
 $sorted = @($rows | Sort-Object @{ Expression = { $order[[string]$_.判定] } }, @{ Expression = { $_.受信日時 }; Descending = $true })
 $todo   = @($sorted | Where-Object { $_.判定 -eq '処理する' })
 
@@ -703,6 +789,8 @@ Write-Host '================ 予定 ================'
 Write-Host "調べたメール            : $count 件"
 Write-Host "「請求」を含むメール    : $($sorted.Count) 件"
 Write-Host "  処理する              : $($todo.Count) 件" -ForegroundColor Green
+$manualCount = @($sorted | Where-Object { $_.判定 -eq '手作業で確認' }).Count
+if ($manualCount -gt 0) { Write-Host "  手作業で確認          : $manualCount 件（パスワード付きZIPなど。自動では処理しません）" -ForegroundColor Yellow }
 Write-Host "  スキップ              : $(@($sorted | Where-Object { $_.判定 -eq 'スキップ' }).Count) 件"
 Write-Host "  対象外                : $(@($sorted | Where-Object { $_.判定 -eq '対象外' }).Count) 件"
 if (-not $ocrOk) { Write-Host ("※ 文字認識が使えないため、添付の中の「請求書」と日付は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }

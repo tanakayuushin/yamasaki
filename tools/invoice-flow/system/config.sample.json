@@ -27,7 +27,9 @@
     "MinImageBytes": 30000,
     "MaxPdfPages": 2,
     "MaxAttachmentsToRead": 5,
-    "MaxFileMB": 15
+    "MaxFileMB": 15,
+    "MaxZipEntries": 20,
+    "MaxZipMB": 50
   },
   "InvoiceDate": {
     "Labels": [
