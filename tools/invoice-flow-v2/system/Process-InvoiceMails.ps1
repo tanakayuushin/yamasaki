@@ -29,6 +29,8 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 }
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
+# このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
+$ToolVersion = '2026-12-01-17'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1369,6 +1371,7 @@ if (-not (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue)) {
     while (-not (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue) -and $waited -lt 60) { Start-Sleep -Seconds 2; $waited += 2 }
     Start-Sleep -Seconds 15
 }
+Write-Host "請求メール処理（添付判定版） 版: $ToolVersion"
 Write-Host 'Outlook に接続しています...（終わるまで Outlook を閉じないでください）'
 $outlook = New-Object -ComObject Outlook.Application
 $ns      = $outlook.GetNamespace('MAPI')
