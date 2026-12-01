@@ -1388,6 +1388,30 @@ else {
         if ($nSkip -gt 0) { Write-Host "  スキップ（設定で飛ばす）   : $nSkip 件" }
         Write-Host "ツールだけが拾ったメール     : $nOnly 件（人はまだ処理していない、または請求書ではない）" -ForegroundColor $(if ($nOnly) { 'Yellow' } else { 'Gray' })
         if ($nDiff -gt 0) { Write-Host "※ 識別番号は同じだが、件名か受信日時が控えと違うもの: $nDiff 件" -ForegroundColor Yellow }
+        # 「ツールだけ」の内訳（判定ごと・受信した月ごと・分類項目ごと）
+        $only = @($csorted | Where-Object { $_.照合 -like 'ツールだけ*' })
+        $breakdown = ''
+        if ($only.Count -gt 0) {
+            Write-Host ''
+            Write-Host '---- 「ツールだけ」の内訳 ----'
+            Write-Host '判定ごと:'
+            foreach ($g in ($only | Group-Object 判定 | Sort-Object Count -Descending)) { Write-Host ("  {0} : {1} 件" -f $g.Name, $g.Count); $breakdown += "$($g.Name) $($g.Count) 件／" }
+            Write-Host '受信した月ごと（判定別）:'
+            foreach ($g in ($only | Group-Object { ([string]$_.受信日時).Substring(0, 7) } | Sort-Object Name)) {
+                $parts = @($g.Group | Group-Object 判定 | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
+                Write-Host ("  {0} : {1} 件（{2}）" -f $g.Name, $g.Count, ($parts -join '、'))
+            }
+            Write-Host '分類項目ごと:'
+            $skipCats = @($Olk.SkipCategories)
+            $cNone = @($only | Where-Object { -not $_.分類項目 }).Count
+            $cSkip = @($only | Where-Object { $c = @(Get-CategoryList ([string]$_.分類項目)); @($c | Where-Object { $skipCats -contains $_ }).Count -gt 0 }).Count
+            $cOther = $only.Count - $cNone - $cSkip
+            Write-Host "  分類項目なし : $cNone 件"
+            Write-Host "  「$($skipCats -join '・')」あり : $cSkip 件（人が対象外と判断したメール）"
+            Write-Host "  そのほかの分類項目あり : $cOther 件（確認者の名前など）"
+            Write-Host '理由の多いもの（上位8つ）:'
+            foreach ($g in ($only | Group-Object { ([string]$_.理由) -replace '（[^（）]*）', '' -replace 'リンク先：.*$', '' } | Sort-Object Count -Descending | Select-Object -First 8)) { Write-Host ("  {0} 件 : {1}" -f $g.Count, $g.Name) }
+        }
         if ($script:OcrCount -gt 0) { Write-Host "（今回、新しく文字認識した添付 : $($script:OcrCount) 件）" }
         if ($script:OcrMissing) { Write-Host ("※ 文字認識が使えないため、添付の中身は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
         if ($fatal) { Write-Host "※ $fatal" -ForegroundColor Red }
