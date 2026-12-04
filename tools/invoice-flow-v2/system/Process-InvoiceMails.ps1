@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-12'
+$ToolVersion = '2026-12-04-13'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1446,7 +1446,7 @@ function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEnco
 
 # 一覧を HTML と CSV に書き出す
 function Write-Report {
-    param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @())
+    param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @(), $TopRows = @(), [string]$TopTitle = '', [string[]]$TopCols = @())
     $cols = @($Cols)
     if ($cols.Count -eq 0) { $cols = @('判定', '理由', '受信日時', '差出人', '件名', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果') }
     $Rows | Select-Object $cols | Export-Csv -LiteralPath $CsvPath -NoTypeInformation -Encoding UTF8
@@ -1467,15 +1467,34 @@ tr.skip td:first-child{background:#fff4d6}
 tr.manual td:first-child{background:#ffd9b3;font-weight:700}
 tr.check td:first-child{background:#fff1a8;font-weight:700}
 tr.out td{color:#7a808c}
+h2{font-size:16px;margin:18px 0 6px}
+table.top{margin-bottom:8px;border:2px solid #d9534f}
+table.top th{background:#f8d7d5}
+tr.hot td{background:#fdeceb}
+tr.hot td:first-child{background:#f5b5b1;font-weight:700}
 .ok{color:#2e7d32;font-weight:700}.ng{color:#c62828;font-weight:700}
 </style></head><body>
 '@)
-    [void]$sb.Append("<h1>$(ConvertTo-HtmlText $Title)</h1><p class=""note"">$(ConvertTo-HtmlText $Note)</p><table><tr>")
+    [void]$sb.Append("<h1>$(ConvertTo-HtmlText $Title)</h1><p class=""note"">$(ConvertTo-HtmlText $Note)</p>")
+    # いちばん上に出す、別の表（照合：人はまだ処理していないが、請求書と思われるメール）
+    $topList = @($TopRows)
+    if ($topList.Count -gt 0 -and @($TopCols).Count -gt 0) {
+        [void]$sb.Append("<h2>$(ConvertTo-HtmlText $TopTitle)</h2><table class=""top""><tr>")
+        foreach ($c in $TopCols) { [void]$sb.Append("<th>$(ConvertTo-HtmlText $c)</th>") }
+        [void]$sb.Append('</tr>')
+        foreach ($r in $topList) {
+            [void]$sb.Append('<tr class="hot">')
+            foreach ($c in $TopCols) { [void]$sb.Append("<td>$(ConvertTo-HtmlText ([string]$r.$c))</td>") }
+            [void]$sb.Append('</tr>')
+        }
+        [void]$sb.Append('</table><h2>すべての一覧</h2>')
+    }
+    [void]$sb.Append('<table><tr>')
     foreach ($c in $cols) { [void]$sb.Append("<th>$(ConvertTo-HtmlText $c)</th>") }
     [void]$sb.Append('</tr>')
     foreach ($r in $Rows) {
         $cls = 'out'
-        if ($r.照合 -eq '一致') { $cls = 'do' } elseif ($r.照合 -like 'ツールだけ*') { $cls = 'check' } elseif ($r.照合 -like 'スキップ*') { $cls = 'skip' } elseif ($r.照合) { $cls = 'manual' }
+        if ($r.照合 -eq '一致') { $cls = 'do' } elseif ($r.照合 -like 'ツールだけ*' -and ([string]$r.優先度) -like '高*') { $cls = 'hot' } elseif ($r.照合 -like 'ツールだけ*') { $cls = 'check' } elseif ($r.照合 -like 'スキップ*') { $cls = 'skip' } elseif ($r.照合) { $cls = 'manual' }
         elseif ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -like '要確認*') { $cls = 'check' } elseif ($r.判定 -eq '手作業で確認' -or $r.判定 -eq 'エラー') { $cls = 'manual' } elseif ($r.判定 -eq 'メールを取り除く') { $cls = 'check' } elseif ($r.判定 -eq 'ファイルを取り出す') { $cls = 'skip' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
         [void]$sb.Append("<tr class=""$cls"">")
         foreach ($c in $cols) {
@@ -2244,8 +2263,49 @@ function Repair-ProjectCompany {
 #   「同じ請求書の別の版」＝ 中身は違い、かつ
 #     ① 元のファイル名が（「再送」「訂正」などを除いて）同じ。ただし「請求書.pdf」のようなありふれた名前は、格納するファイル名も同じときだけ
 #     ② ファイル名が違うときは、件名が（同じく除いて）同じで、どちらのメールも請求書の添付が1つ、かつ件名かファイル名に「再送」などがあるとき
+# 2つの添付（古い $Fa、新しい $Fb）が「同じ請求書の別の版」と言えるか（中身が違うことは、呼ぶ側で確かめる）
+function Test-ResentPair {
+    param($Fa, $Fb, $RowA, $RowB, [int]$CountA, [int]$CountB)
+    $fbMark = [bool](Test-ResendMark ([string]$Fb.OrgName))
+    if (-not $RowB.ResendMark -and -not $fbMark) { return $false }
+    $ka = Get-ResendKey ([string]$Fa.OrgName) $true
+    $kb = Get-ResendKey ([string]$Fb.OrgName) $true
+    if ($ka -and $ka -eq $kb) {
+        if ($ka.Length -lt 4 -or $ka -match '^(?:御|ご)?請求書?$') { return ([string]$Fa.Name -eq [string]$Fb.Name) }
+        return $true
+    }
+    if ($CountA -eq 1 -and $CountB -eq 1 -and ($RowB.ResendSubject -or $fbMark)) {
+        $sa = Get-ResendKey ([string]$RowA.件名) $false
+        $sb = Get-ResendKey ([string]$RowB.件名) $false
+        if ($sa.Length -ge 4 -and $sa -eq $sb) { return $true }
+    }
+    return $false
+}
+# 照合用：このメールより後に、同じ差出人から「再送・訂正版」が届いているか。あれば「12/1 17:05「件名」」の形で返す
+function Find-NewerVersion {
+    param($Row, $Candidates)
+    if (-not $ReplaceResent) { return '' }
+    $ta = Get-RowTime $Row
+    $filesA = @($Row.Files)
+    if ($ta -eq [datetime]::MinValue -or $filesA.Count -eq 0) { return '' }
+    foreach ($b in @($Candidates)) {
+        if ($b.判定 -ne '処理する' -or [string]$b.EntryID -eq [string]$Row.EntryID) { continue }
+        $tb = Get-RowTime $b
+        if ($tb -le $ta -or ($tb - $ta).TotalDays -gt $ResendDays) { continue }
+        $filesB = @($b.Files)
+        if ($filesB.Count -eq 0) { continue }
+        # 中身が同じ添付があるメールは、差し替えではない（同じファイルの送り直し）
+        $bh = @($b.Hashes)
+        if (@(@($Row.Hashes) | Where-Object { $_ -and ($bh -contains $_) }).Count -gt 0) { continue }
+        foreach ($fb in $filesB) {
+            foreach ($fa in $filesA) {
+                if (Test-ResentPair $fa $fb $Row $b $filesA.Count $filesB.Count) { return ($tb.ToString('M/d HH:mm') + '「' + [string]$b.件名 + '」') }
+            }
+        }
+    }
+    return ''
+}
 $script:ResentCache = @{}
-$script:ResentHash = @{}
 function Get-ResentFiles {
     param($Row, [bool]$IsTodo)
     $key = [string]$Row.EntryID
@@ -2326,22 +2386,9 @@ function Resolve-ResentMails {
                 $filesA = @($script:ResentCache[[string]$a.EntryID])
                 if ($filesA.Count -eq 0) { continue }
                 foreach ($fb in $filesB) {
-                    $fbMark = [bool](Test-ResendMark ([string]$fb.OrgName))
-                    if (-not $b.ResendMark -and -not $fbMark) { continue }
-                    $kb = Get-ResendKey ([string]$fb.OrgName) $true
                     foreach ($fa in $filesA) {
                         if (-not $fa.Hash -or -not $fb.Hash -or $fa.Hash -eq $fb.Hash) { continue }
-                        $ka = Get-ResendKey ([string]$fa.OrgName) $true
-                        $same = $false
-                        if ($ka -and $ka -eq $kb) {
-                            if ($ka.Length -lt 4 -or $ka -match '^(?:御|ご)?請求書?$') { $same = ([string]$fa.Name -eq [string]$fb.Name) } else { $same = $true }
-                        }
-                        elseif ($filesA.Count -eq 1 -and $filesB.Count -eq 1 -and ($b.ResendSubject -or $fbMark)) {
-                            $sa = Get-ResendKey ([string]$a.件名) $false
-                            $sb = Get-ResendKey ([string]$b.件名) $false
-                            if ($sa.Length -ge 4 -and $sa -eq $sb) { $same = $true }
-                        }
-                        if (-not $same) { continue }
+                        if (-not (Test-ResentPair $fa $fb $a $b $filesA.Count $filesB.Count)) { continue }
                         $newer = $tb.ToString('M/d HH:mm') + '「' + [string]$b.件名 + '」'
                         if ($aTodo) {
                             # 古いほうは、まだ処理前：その添付は格納しない
@@ -3104,12 +3151,26 @@ else {
         $humanHashes = @{}; $humanFolders = @{}
         foreach ($hk in @($human.Keys)) { if ($human[$hk].Folder) { $humanFolders[[string]$human[$hk].Folder] = $true } }
         foreach ($row in $out) { if ($row.照合 -like '一致*' -or $row.照合 -like '取りこぼし*') { foreach ($hh in @($row.Hashes)) { if ($hh) { $humanHashes[[string]$hh] = $true } } } }
+        # 差出人ごとの「処理する」のメール（あとから再送・訂正版が届いているかを調べるため）
+        $rowsBySender = @{}
+        foreach ($row in $allRows) {
+            if ($row.判定 -ne '処理する' -or -not $row.SenderAdr) { continue }
+            $nk = [string]$row.SenderAdr
+            if (-not $rowsBySender.ContainsKey($nk)) { $rowsBySender[$nk] = New-Object System.Collections.Generic.List[object] }
+            $rowsBySender[$nk].Add($row)
+        }
         foreach ($row in $out) {
             if ($row.照合 -notlike 'ツールだけ*') { continue }
             $same = @(@($row.Hashes) | Where-Object { $_ -and $humanHashes.ContainsKey([string]$_) }).Count
             if ($same -gt 0) { $row.優先度 = '低（同じ添付ファイルが、処理済みのメールにある）' }
             elseif ($row.判定 -eq '処理する') {
+                $newerVer = ''
+                try {
+                    $nk = [string]$row.SenderAdr
+                    if ($nk -and $rowsBySender.ContainsKey($nk)) { $newerVer = [string](Find-NewerVersion $row $rowsBySender[$nk]) }
+                } catch { $newerVer = '' }
                 if ($row.CopyFolderName -and -not $humanFolders.ContainsKey([string]$row.CopyFolderName)) { $row.優先度 = "低（コピー先の月の控えフォルダ「$($row.CopyFolderName)」がない）" }
+                elseif ($newerVer) { $row.優先度 = "低（あとから再送・訂正版が届いている：$newerVer）" }
                 else { $row.優先度 = '高（請求書と判断）' }
             }
             elseif ($row.判定 -eq '要確認（リンク）' -and $row.LinkWeak) { $row.優先度 = '低（リンクが請求書用かは不明）' }
@@ -3118,7 +3179,7 @@ else {
         }
         $porder = @{ '高' = 0; '中' = 1; '低' = 2 }
         $corder = @{ '取りこぼし' = 0; '元のメールが見つからない' = 1; 'ツールだけ（人は未処理）' = 2; 'スキップ（設定で飛ばすメール）' = 3; '一致' = 4 }
-        $csorted = @($out | Sort-Object @{ Expression = { $k = ([string]$_.照合 -replace '（件名か受信日時が控えと違う）', ''); if ($corder.ContainsKey($k)) { $corder[$k] } else { 0 } } }, @{ Expression = { $pk = ([string]$_.優先度 + ' ').Substring(0, 1); if ($porder.ContainsKey($pk)) { $porder[$pk] } else { 9 } } }, @{ Expression = { $_.受信日時 }; Descending = $true })
+        $csorted = @($out | Sort-Object @{ Expression = { $k = ([string]$_.照合 -replace '（件名か受信日時が控えと違う）', ''); if ($k -like 'ツールだけ*' -and ([string]$_.優先度) -like '高*') { -1 } elseif ($corder.ContainsKey($k)) { $corder[$k] } else { 0 } } }, @{ Expression = { $pk = ([string]$_.優先度 + ' ').Substring(0, 1); if ($porder.ContainsKey($pk)) { $porder[$pk] } else { 9 } } }, @{ Expression = { $_.受信日時 }; Descending = $true })
         $nMatch = @($csorted | Where-Object { $_.照合 -like '一致*' }).Count
         $nMiss  = @($csorted | Where-Object { $_.照合 -like '取りこぼし*' }).Count
         $nGone  = @($csorted | Where-Object { $_.照合 -like '元のメール*' }).Count
@@ -3145,13 +3206,16 @@ else {
         $sPoint = 0
         if ($sBase -gt 0) { $sPoint = [int][Math]::Floor(100.0 * $sGot / $sBase) }
         if ($sBase -gt 0 -and $sGot -eq $sBase) { $scoreText = "満点（$sBase 件中 $sGot 件）" } else { $scoreText = "$sPoint 点（$sBase 件中 $sGot 件。満点まで あと $($scoreRest.Count) 件）" }
+        # --- 人はまだ処理していないが、請求書と思われるメール（「ツールだけ」で、優先度が高） ---
+        $hotRows = @($csorted | Where-Object { $_.照合 -like 'ツールだけ*' -and ([string]$_.優先度) -like '高*' } | Sort-Object @{ Expression = { $_.受信日時 }; Descending = $true })
         $htmlPath = Join-Path $logDir ("照合_$stamp.html")
         $csvPath  = Join-Path $logDir ("照合_$stamp.csv")
         $note = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメールで、人が処理したもの $($human.Count) 件と、ツールが拾うものを、メールの識別番号で1通ずつ突き合わせました（何も変更していません）。" +
                 "一致 $nMatch 件／取りこぼし $nMiss 件／元のメールが見つからない $nGone 件／スキップ $nSkip 件／ツールだけ $nOnly 件。" +
-                "採点：$scoreText（添付で処理する $sPdf 件＋リンクの候補 $sLink 件。「採点」の列が × のメールが、足りない分です）。"
+                "採点：$scoreText（添付で処理する $sPdf 件＋リンクの候補 $sLink 件。「採点」の列が × のメールが、足りない分です）。" +
+                "人はまだ処理していないが、請求書と思われるメールは $($hotRows.Count) 件（いちばん上の赤い表）。"
         if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル')
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル') $hotRows "人はまだ処理していないが、請求書と思われるメール：$($hotRows.Count) 件（フラグが「なし」＝まだ手つかず。「完了」＝完了になっているが、控えが見当たらない）" @('受信日時', '差出人', '件名', '添付ファイル', 'フラグ', '分類項目', '請求日', '理由')
 
         Write-Host ''
         Write-Host '================ 照合 ================'
@@ -3190,6 +3254,26 @@ else {
         if ($sPdf -gt 0) {
             $sMonth = @($csorted | Where-Object { $_.採点 -eq '○（添付）' -and [string]$_.CopyFolderName -eq [string]$_.フォルダ }).Count
             Write-Host "  参考：①のうち、月のフォルダも人と同じ : $sMonth 件（$sPdf 件中）"
+        }
+        # 人はまだ処理していないが、請求書と思われるメール（1通ずつ）
+        Write-Host ''
+        if ($hotRows.Count -eq 0) {
+            Write-Host '---- 人はまだ処理していないが、請求書と思われるメール : 0 件 ----'
+        } else {
+            Write-Host "---- 人はまだ処理していないが、請求書と思われるメール : $($hotRows.Count) 件（一覧のいちばん上の赤い表） ----" -ForegroundColor Red
+            foreach ($fg in ($hotRows | Group-Object フラグ | Sort-Object Name -Descending)) {
+                $fgNote = ''
+                if ($fg.Name -eq 'なし') { $fgNote = '（まだ手つかず）' } elseif ($fg.Name -eq '完了') { $fgNote = '（完了になっているが、控えが見当たらない）' }
+                Write-Host ("  フラグ {0} : {1} 件{2}" -f $fg.Name, $fg.Count, $fgNote)
+                foreach ($hr in $fg.Group) {
+                    $hj = [string]$hr.件名
+                    if ($hj.Length -gt 34) { $hj = $hj.Substring(0, 34) + '…' }
+                    $hf = [string]$hr.添付ファイル
+                    if ($hf.Length -gt 50) { $hf = $hf.Substring(0, 50) + '…' }
+                    Write-Host ("    ・{0} {1}「{2}」" -f [string]$hr.受信日時, [string]$hr.差出人, $hj)
+                    Write-Host ("        添付 : {0}" -f $hf)
+                }
+            }
         }
         # 「ツールだけ」の内訳（判定ごと・受信した月ごと・分類項目ごと）
         $only = @($csorted | Where-Object { $_.照合 -like 'ツールだけ*' })
