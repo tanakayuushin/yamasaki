@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-08'
+$ToolVersion = '2026-12-04-09'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -622,7 +622,7 @@ function Expand-ZipAttachment {
                 } finally { $fs.Dispose(); $zin.Dispose() }
                 if (-not $ok) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue; continue }
                 $n++
-                $res.Files += [pscustomobject]@{ Att = $null; Name = $inner; Kind = $kind; Temp = $out; Size = [double]$total; From = $ZipName; HasWord = $false; Date = $null; Company = ''; CompanyFrom = ''; Content = ''; DateMiss = ''; MonthDate = $null; MonthSource = '' }
+                $res.Files += [pscustomobject]@{ Att = $null; Name = $inner; Kind = $kind; Temp = $out; Size = [double]$total; From = $ZipName; HasWord = $false; Date = $null; Company = ''; CompanyFrom = ''; Content = ''; DateMiss = ''; MonthDate = $null; MonthSource = ''; CompanyWeak = $false; CompanyAlt = ''; CompanyAltFrom = '' }
             }
         } finally { $zip.Dispose() }
     } catch { $res.Error = [string]$_.Exception.Message }
@@ -667,6 +667,20 @@ function Get-CompanyCore {
     if ($c.Length -lt 2) { return '' }
     return $c
 }
+# 工事や建物の名前の一部として書かれた会社名（「〇〇(株)工場新築工事」の〇〇(株)。施主など）は、発行元ではない
+$ProjectAfter  = '^(?:工場(?!長)|倉庫|様邸|邸|[^\s。、,.:;のをはがにでと]{0,12}?(?:(?:新築|改修|改装|増築|解体|修繕)工事|計画|プロジェクト))'
+$ProjectInName = '(?:新築|改修|改装|増築|解体|修繕)工事|様邸|プロジェクト'
+$ProjectLabelBefore = '(?:工事名称|工事件名|工事名|現場名称|現場名|物件名称|物件名|案件名|件名)\s?:?\s?$'
+$ProjectAfterFlat = '^(?:(?:工場|倉庫)?(?:新築|改修|改装|増築|解体|修繕)工事|様邸)'
+function Test-ProjectUse {
+    param([string]$Line, [int]$Index, [int]$Length, [string]$Name)
+    try {
+        if ($Name -match $ProjectInName) { return $true }
+        if ($Line.Substring($Index + $Length) -match $ProjectAfter) { return $true }
+        if ($Line.Substring(0, $Index) -match $ProjectLabelBefore) { return $true }
+    } catch { }
+    return $false
+}
 # 自社の名前（宛名に書かれているので、発行元と間違えないように除く）
 $OwnCores = @($Config.OwnCompanyNames | Where-Object { $_ } | ForEach-Object { Get-CompanyCore (ConvertTo-MatchText ([string]$_)) } | Where-Object { $_ })
 function Test-OwnCompany {
@@ -694,17 +708,19 @@ function Find-IssuerCompany {
             if ($name -match '銀行|信用金庫|信用組合|労働金庫|農業協同組合') { continue }   # 振込先の銀行は、発行元ではない
             $after = $line.Substring($m.Index + $m.Length)
             $isAddr = ($after -match '^\s?(御中|様|殿)')
+            $isProj = (Test-ProjectUse $line $m.Index $m.Length $name)
             $last = [Math]::Min($lines.Count - 1, $i + 4)
             $block = ((@($lines[$i..$last]) | ForEach-Object { ([string]$_) -replace '\s', '' }) -join ' ')
             $score = 0
             if ($block -match '〒|TEL|電話|FAX|登録番号|T\d{13}|代表取締役') { $score += 3 }
             if ($isAddr) { $score -= 5 }
-            $cands += [pscustomobject]@{ Name = $name; Line = $i; Score = $score; Addr = $isAddr }
+            if ($isProj) { $score -= 4 }
+            $cands += [pscustomobject]@{ Name = $name; Line = $i; Score = $score; Addr = $isAddr; Proj = $isProj }
         }
     }
     if ($cands.Count -eq 0) { return '' }
     $pick = @($cands | Sort-Object @{ Expression = { $_.Score }; Descending = $true }, Line) | Select-Object -First 1
-    if ($pick.Addr) { return '' }
+    if ($pick.Addr -or $pick.Proj) { return '' }
     $script:IssuerScore = [int]$pick.Score
     return [string]$pick.Name
 }
@@ -823,6 +839,7 @@ function Find-MailCompanies {
             if (Test-OwnCompany $name) { continue }
             $after = $line.Substring($m.Index + $m.Length)
             if ($after -match '^\s?(御中|様|殿)') { continue }
+            if (Test-ProjectUse $line $m.Index $m.Length $name) { continue }   # 件名の「〇〇(株)工場新築工事」などは、工事の名前
             $last = [Math]::Min($lines.Count - 1, $i + 5)
             $block = ((@($lines[$i..$last]) | ForEach-Object { ([string]$_) -replace '\s', '' }) -join ' ')
             $score = 0
@@ -832,7 +849,22 @@ function Find-MailCompanies {
     }
     return $found
 }
+# 差出人の表示名を、ファイル名に使える形にする（会社名がどこにも見つからないときの最後の手。個人の方の請求書など）
+function Get-SenderLabel {
+    param([string]$SenderName)
+    if ([string]::IsNullOrEmpty($SenderName)) { return '' }
+    $n = (($SenderName.Normalize([Text.NormalizationForm]::FormKC)) -replace '<[^>]*>', '').Trim()
+    $n = $n.Trim('"', "'", ' ')
+    if (-not $n -or $n -match '@') { return '' }
+    if ($n -match '^(?:info|mail|keiri|seikyu|noreply|no-reply|admin|support|office|sales|contact|経理|総務|事務|請求|営業|受付|代表)') { return '' }
+    $n = ($n -replace '\s+', ' ').Trim()
+    if ($n.Length -lt 2 -or $n.Length -gt 25) { return '' }
+    if (Test-OwnCompany $n) { return '' }
+    if ($n -match '^[\x20-\x7E]+$') { $n = $n -replace ' ', '_' }
+    return $n
+}
 # このメールにある会社名の候補（頼りになる順）：差出人の名前 → 本文の署名（住所・電話の近く）→ 件名 → 本文のほかの場所
+#   最後に、差出人の表示名そのもの（Weak。会社名かどうかは分からないので、ほかに何も見つからないときだけ使う）
 function Get-MailCompanyNames {
     param([string]$SenderName, [string]$Body, [string]$Subject)
     $all = @()
@@ -852,12 +884,18 @@ function Get-MailCompanyNames {
         $seen[$c.Core] = $true
         $out += $c
     }
+    # 転送されたメール（FW:）は、差出人が発行元ではないので、表示名は使わない
+    if ($out.Count -eq 0 -and ([string]$Subject) -notmatch '^\s*(?:FW|FWD|転送)\s*[:：]') {
+        $label = ''
+        try { $label = Get-SenderLabel $SenderName } catch { $label = '' }
+        if ($label) { $out += [pscustomobject]@{ Name = $label; Core = $label; From = '差出人の名前（会社名かどうかは不明）'; Score = 0; Line = 0; Weak = $true } }
+    }
     return $out
 }
 # メールにある会社名のうち、請求書の文字と合うもの：①請求書の中にそのまま出てくる ②読み取った会社名とだいたい同じ
 function Select-MailCompany {
     param([string]$OcrName, [string]$Text, $MailNames)
-    $names = @($MailNames | Where-Object { $_ })
+    $names = @($MailNames | Where-Object { $_ -and -not $_.Weak })
     if ($names.Count -eq 0) { return $null }
     $t = ConvertTo-MatchText $Text
     if ($t) { foreach ($c in $names) { if ($c.Core.Length -ge 3 -and $t.IndexOf([string]$c.Core, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $c } } }
@@ -1011,6 +1049,9 @@ function Resolve-ListName {
 function Resolve-Company {
     param([string]$Text, [string]$SenderAdr, $MailNames, [string]$Path, [string]$Kind, [bool]$TryStamp)
     $script:CompanyFrom = ''
+    $script:CompanyWeak = $false   # 請求書の文字だけで決めた（業者一覧にもメールにも裏付けがない）会社名か
+    $script:CompanyAlt = ''        # そのとき、代わりに使える会社名（差出人のアドレス → メールにある会社名 → 差出人の名前）
+    $script:CompanyAltFrom = ''
     $names = @($MailNames | Where-Object { $_ })
     $ocr = ''
     $ocrScore = 0
@@ -1042,10 +1083,22 @@ function Resolve-Company {
             }
         }
     }
-    $strongMail = @($names | Where-Object { $_.From -ne '本文' -or $_.Score -ge 3 }) | Select-Object -First 1
+    # 差出人のアドレスが業者一覧にあるか
+    $senderName = ''
+    if ($how -eq 'sender' -and $listName) { $senderName = [string]$listName }
+    elseif ($SenderAdr) { try { $sn = [string](Resolve-ListName '' '' $SenderAdr); if ($sn -and $script:VendorHow -eq 'sender') { $senderName = $sn } } catch { $senderName = '' } }
+    # 読み取った会社名の近くに住所・電話などがなく、差出人が業者一覧にある（別の会社）ときは、業者一覧のほうを使う
+    if ($ocr -and $ocrScore -le 0 -and $senderName) { $script:CompanyFrom = '差出人のアドレス（業者一覧）'; return $senderName }
+    $strongMail = @($names | Where-Object { -not $_.Weak -and ($_.From -ne '本文' -or $_.Score -ge 3) }) | Select-Object -First 1
     # 読み取った会社名の近くに住所・電話などがなく、メールにはっきりした会社名があるときは、メールのほうを使う
     if ($ocr -and $ocrScore -le 0 -and $strongMail) { $script:CompanyFrom = 'メールの' + [string]$strongMail.From; return (Resolve-ListName ([string]$strongMail.Name) '' '') }
-    if ($ocr) { if (-not $script:CompanyFrom) { $script:CompanyFrom = '請求書' }; return $ocr }
+    if ($ocr) {
+        if (-not $script:CompanyFrom) { $script:CompanyFrom = '請求書' }
+        $script:CompanyWeak = $true
+        if ($senderName) { $script:CompanyAlt = $senderName; $script:CompanyAltFrom = '差出人のアドレス（業者一覧）' }
+        elseif ($names.Count -gt 0) { $script:CompanyAlt = [string](Resolve-ListName ([string]$names[0].Name) '' ''); $script:CompanyAltFrom = 'メールの' + [string]$names[0].From }
+        return $ocr
+    }
     if ($how -eq 'sender' -and $listName) { $script:CompanyFrom = '差出人のアドレス（業者一覧）'; return $listName }
     if ($names.Count -gt 0) { $script:CompanyFrom = 'メールの' + [string]$names[0].From; return (Resolve-ListName ([string]$names[0].Name) '' '') }
     return ''
@@ -1125,6 +1178,8 @@ function Get-ShortContent {
     if ($m.Success) { return $m.Groups[1].Value }
     # 「〇〇ビル改修工事に伴う電気設備工事」→「〇〇ビル改修工事」まで
     $t = $s -replace '(?:に伴う|における|に係る|に関する|に付帯する).*$', ''
+    # 「〇〇改修工事先行解体工事…」→「〇〇改修工事」まで（最初の工事の名前より後ろは除く）
+    $t = $t -replace '^(.{2,}?(?:新築|改修|改装|改築|増築|増改築|解体|修繕|補修)工事).+$', '$1'
     if ($t.Length -lt 2) { $t = $s }
     for ($n = 0; $n -lt 12; $n++) {
         $u = $t -replace $ContentTrail, ''
@@ -1617,9 +1672,18 @@ function Resolve-VendorName {
     if ($t) {
         foreach ($v in $list) {
             if (-not $v.Core) { continue }
-            $pos = -1
-            if ($v.Core.Length -ge 4) { $pos = $t.IndexOf($v.Core, [StringComparison]::OrdinalIgnoreCase) }
-            elseif ($v.Norm.Length -ge 4 -and $v.Norm -ne $v.Core) { $pos = $t.IndexOf($v.Norm, [StringComparison]::OrdinalIgnoreCase) }   # 短い名前は「株式会社」なども含めて一致するときだけ
+            $key = ''
+            if ($v.Core.Length -ge 4) { $key = [string]$v.Core }
+            elseif ($v.Norm.Length -ge 4 -and $v.Norm -ne $v.Core) { $key = [string]$v.Norm }   # 短い名前は「株式会社」なども含めて一致するときだけ
+            if (-not $key) { continue }
+            $pos = $t.IndexOf($key, [StringComparison]::OrdinalIgnoreCase)
+            # 「〇〇(株)工場新築工事」のように、工事の名前の一部として出てくるところは数えない
+            while ($pos -ge 0) {
+                $rest = ($t.Substring($pos + $key.Length)) -replace ('^(?:' + $CorpForm + ')'), ''
+                if ($rest -notmatch $ProjectAfterFlat) { break }
+                if (($pos + 1) -ge $t.Length) { $pos = -1; break }
+                $pos = $t.IndexOf($key, $pos + 1, [StringComparison]::OrdinalIgnoreCase)
+            }
             if ($pos -ge 0) { $hits += [pscustomobject]@{ Pos = $pos; V = $v } }
         }
     }
@@ -1842,7 +1906,7 @@ function Get-MailJudgement {
             else { continue }
             $tmp = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '_' + (Get-SafeFileName $name))
             $att.SaveAsFile($tmp)
-            $attObjs += [pscustomobject]@{ Att = $null; Name = $name; Kind = $kind; Temp = $tmp; Size = [double]$att.Size; From = ''; HasWord = $false; Date = $null; Company = ''; CompanyFrom = ''; Content = ''; Level = 'none'; Why = ''; DateMiss = ''; MonthDate = $null; MonthSource = '' }
+            $attObjs += [pscustomobject]@{ Att = $null; Name = $name; Kind = $kind; Temp = $tmp; Size = [double]$att.Size; From = ''; HasWord = $false; Date = $null; Company = ''; CompanyFrom = ''; CompanyWeak = $false; CompanyAlt = ''; CompanyAltFrom = ''; Content = ''; Level = 'none'; Why = ''; DateMiss = ''; MonthDate = $null; MonthSource = '' }
         }
         finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($att) } catch { } }
     }
@@ -1906,7 +1970,7 @@ function Get-MailJudgement {
             }
             # 会社名：請求書の文字 → 業者一覧・メール（差出人の名前・本文・件名）で確かめる → 請求書と判断した添付は、ハンコの色を消して読み直す
             if ($null -eq $mailNames) { try { $mailNames = @(Get-MailCompanyNames ([string]$Mail.SenderName) $body $subject) } catch { $mailNames = @() } }
-            try { $a.Company = Resolve-Company ([string]$text) $senderAdr $mailNames ([string]$a.Temp) ([string]$a.Kind) ($a.Level -eq 'strong'); $a.CompanyFrom = [string]$script:CompanyFrom } catch { }
+            try { $a.Company = Resolve-Company ([string]$text) $senderAdr $mailNames ([string]$a.Temp) ([string]$a.Kind) ($a.Level -eq 'strong'); $a.CompanyFrom = [string]$script:CompanyFrom; $a.CompanyWeak = [bool]$script:CompanyWeak; $a.CompanyAlt = [string]$script:CompanyAlt; $a.CompanyAltFrom = [string]$script:CompanyAltFrom } catch { }
         }
         $strong = @($attObjs | Where-Object { $_.Level -eq 'strong' })
         $weak   = @($attObjs | Where-Object { $_.Level -eq 'weak' })
@@ -2005,7 +2069,8 @@ function Get-MailJudgement {
         $mailCompany = ''
         $mc = @($attObjs | Where-Object { $_.Level -eq 'strong' -and $_.Company }) | Select-Object -First 1
         if (-not $mc) { $mc = @($attObjs | Where-Object { $_.Company }) | Select-Object -First 1 }
-        if ($mc) { $mailCompany = [string]$mc.Company }
+        $mcWeak = $false; $mcAlt = ''; $mcAltFrom = ''
+        if ($mc) { $mailCompany = [string]$mc.Company; $mcWeak = [bool]$mc.CompanyWeak; $mcAlt = [string]$mc.CompanyAlt; $mcAltFrom = [string]$mc.CompanyAltFrom }
         # ファイル名に入れる内容（〇〇様邸 など）が添付から読み取れないときのために、件名・本文からも探しておく
         $mailContent = ''
         try { $mailContent = Find-ContentPattern $subject } catch { }
@@ -2016,7 +2081,8 @@ function Get-MailJudgement {
         $row.Files = @($attObjs | Where-Object { $_.Level -eq 'strong' } | ForEach-Object {
             $comp = [string]$_.Company
             $cfrom = [string]$_.CompanyFrom
-            if (-not $comp) { $comp = $mailCompany; $cfrom = '' }
+            $cweak = [bool]$_.CompanyWeak; $calt = [string]$_.CompanyAlt; $caltFrom = [string]$_.CompanyAltFrom
+            if (-not $comp) { $comp = $mailCompany; $cfrom = ''; $cweak = $mcWeak; $calt = $mcAlt; $caltFrom = $mcAltFrom }
             # 月：請求書と判断した添付は、その添付から読み取った月。読み取れない添付は、このメールの月（格納先と同じ）
             $fm = $invDate
             if ($_.Level -eq 'strong') { if ($_.Date) { $fm = [datetime]$_.Date } elseif ($_.MonthDate) { $fm = [datetime]$_.MonthDate } }
@@ -2026,7 +2092,7 @@ function Get-MailJudgement {
             $orgTemp = $_.Temp
             $cont = ''
             try { $cont = [string](Select-Content $ocrCont $orgName ([string]$subject) $bodyHead $mailContent) } catch { $cont = $ocrCont }
-            [pscustomobject]@{ Name = (Get-SaveName $orgName $comp $cont $fm); Temp = $orgTemp; NoContent = (-not $cont); CompanyFrom = $cfrom }
+            [pscustomobject]@{ Name = (Get-SaveName $orgName $comp $cont $fm); Temp = $orgTemp; NoContent = (-not $cont); CompanyFrom = $cfrom; Company = $comp; CompanyWeak = $cweak; CompanyAlt = $calt; CompanyAltFrom = $caltFrom; OrgName = $orgName; Content = $cont; Month = $fm }
         })
         $row.格納するファイル名 = (@($row.Files | ForEach-Object { $_.Name }) -join ' / ')
         if (-not $mailCompany) { $row.格納するファイル名 += '（会社名は読み取れず）' }
@@ -2050,6 +2116,52 @@ function Clear-RowTemps {
     param($Row)
     if ($Row.判定 -eq '処理する') { return }
     foreach ($t in @($Row.Temps)) { if ($t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue } }
+}
+
+# 会社名の確かめ（調べたメール全体を見て）
+#   請求書の文字だけで決めた会社名（業者一覧にもメールにも裏付けがないもの）が、ほかの差出人（2つ以上）のメールの
+#   件名・添付ファイル名にも出てくるときは、発行元ではなく、工事の名前に入っている会社（施主など）とみなして、会社名を付け直す
+function Repair-ProjectCompany {
+    param($Rows)
+    $texts = @()
+    foreach ($r in $Rows) {
+        $key = [string]$r.SenderAdr
+        if (-not $key) { $key = [string]$r.差出人 }
+        $texts += [pscustomobject]@{ Key = $key; Text = (ConvertTo-MatchText (([string]$r.件名) + ' ' + ([string]$r.添付ファイル))) }
+    }
+    $fixed = 0
+    foreach ($r in $Rows) {
+        if ($r.判定 -ne '処理する') { continue }
+        $myKey = [string]$r.SenderAdr
+        if (-not $myKey) { $myKey = [string]$r.差出人 }
+        $dropped = @()
+        foreach ($f in @($r.Files)) {
+            if (-not $f.CompanyWeak -or -not $f.Company) { continue }
+            $core = Get-CompanyShort ([string]$f.Company)
+            if ($core.Length -lt 3) { continue }
+            $others = @{}
+            foreach ($t in $texts) {
+                if ($t.Key -eq $myKey) { continue }
+                if ($t.Text -and $t.Text.IndexOf($core, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $others[$t.Key] = $true }
+            }
+            if ($others.Count -lt 2) { continue }
+            $oldName = [string]$f.Name
+            $f.Company = [string]$f.CompanyAlt
+            $f.CompanyFrom = [string]$f.CompanyAltFrom
+            $f.CompanyWeak = $false
+            $f.Name = Get-SaveName ([string]$f.OrgName) ([string]$f.Company) ([string]$f.Content) $f.Month
+            if ($oldName -and $oldName -ne $f.Name) { $r.格納するファイル名 = ([string]$r.格納するファイル名).Replace($oldName, [string]$f.Name) }
+            if ($dropped -notcontains $core) { $dropped += $core }
+            $fixed++
+        }
+        if ($dropped.Count -gt 0) {
+            $r.格納するファイル名 += '（「' + ($dropped -join '」「') + '」は、ほかの会社のメールにも出てくる名前のため、会社名にしていません'
+            $alts = @($r.Files | ForEach-Object { [string]$_.CompanyFrom } | Where-Object { $_ -and $_ -ne '請求書' -and $_ -ne '請求書とメール' } | Select-Object -Unique)
+            if ($alts.Count -gt 0) { $r.格納するファイル名 += '。会社名の決め手：' + ($alts -join '・') }
+            $r.格納するファイル名 += '）'
+        }
+    }
+    return $fixed
 }
 
 # ---------------------------------------------------------------------------
@@ -2916,6 +3028,8 @@ else {
         try { Start-Process -FilePath $htmlPath } catch { }
     }
     else {
+    # --- 会社名の確かめ（メール全体を見て） ---
+    try { [void](Repair-ProjectCompany $rows) } catch { }
     # --- 予定の一覧 ---
     $htmlPath = Join-Path $logDir ("請求メール処理_$stamp.html")
     $csvPath  = Join-Path $logDir ("請求メール処理_$stamp.csv")
