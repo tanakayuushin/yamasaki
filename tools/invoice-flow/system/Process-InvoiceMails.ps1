@@ -34,7 +34,7 @@ $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom
 $Olk  = $Config.Outlook
 $Flow = $Config.Flow
 # 格納するファイル名に付ける月の書き方（{M} {MM} {yyyy} が使える。空にすると月を付けない。設定になければ「{M}月分」）
-$FileNameMonth = '{M}月分'
+$FileNameMonth = ''
 if ($null -ne $Config.Storage -and $null -ne $Config.Storage.FileNameMonth) { $FileNameMonth = [string]$Config.Storage.FileNameMonth }
 $Sto  = $Config.Storage
 
@@ -430,7 +430,7 @@ function Expand-ZipAttachment {
                 } finally { $fs.Dispose(); $zin.Dispose() }
                 if (-not $ok) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue; continue }
                 $n++
-                $res.Files += [pscustomobject]@{ Att = $null; Name = $inner; Kind = $kind; Temp = $out; Size = [double]$total; From = $ZipName; HasWord = $false; Date = $null; Company = '' }
+                $res.Files += [pscustomobject]@{ Att = $null; Name = $inner; Kind = $kind; Temp = $out; Size = [double]$total; From = $ZipName; HasWord = $false; Date = $null; Company = ''; Content = '' }
             }
         } finally { $zip.Dispose() }
     } catch { $res.Error = [string]$_.Exception.Message }
@@ -513,33 +513,151 @@ function Find-IssuerCompany {
     if ($pick.Addr) { return '' }
     return [string]$pick.Name
 }
-# ファイル名に、その月がすでに入っているか（「10月」「2026年10月」「2026-10」「20261031」など）
-function Test-NameHasMonth {
-    param([string]$FileName, [datetime]$Month)
-    $t = ConvertTo-MatchText $FileName
-    $m = [string]$Month.Month
-    $mm = $Month.ToString('MM')
-    $y = $Month.ToString('yyyy')
-    if ($t -match ('(?<!\d)0?' + $m + '月')) { return $true }
-    if ($t -match ('(?<!\d)' + $y + '[年/._\-]?' + $mm)) { return $true }
-    if ($t -match ('(?<!\d)' + $y + '[年/._\-]' + $m + '(?!\d)')) { return $true }
-    return $false
+# --- 格納するときのファイル名：「会社の名前　内容」（会社名は「株式会社」などを除く） ---
+#   内容＝請求書に書かれた工事名・現場名などを短くしたもの（〇〇様邸、〇〇民泊、店の名前 など）
+$NameSep = [string][char]0x3000
+$UnknownContent = '請求書'
+$ContentMaxLen = 20
+$ContentLabels = @('工事名称', '工事件名', '工事名', '現場名称', '現場名', '物件名称', '物件名', '案件名', '件名')
+$KnownContents = @()
+if ($null -ne $Config.FileName) {
+    if ($null -ne $Config.FileName.Separator) { $NameSep = [string]$Config.FileName.Separator }
+    if ($null -ne $Config.FileName.UnknownContent) { $UnknownContent = [string]$Config.FileName.UnknownContent }
+    if ($Config.FileName.MaxContentLength) { $ContentMaxLen = [int]$Config.FileName.MaxContentLength }
+    if ($null -ne $Config.FileName.ContentLabels) { $ContentLabels = @($Config.FileName.ContentLabels | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+    if ($null -ne $Config.FileName.KnownContents) { $KnownContents = @($Config.FileName.KnownContents | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+}
+$ContentLabelRe = ''
+if ($ContentLabels.Count -gt 0) {
+    $ContentLabelRe = '(?:' + ((@($ContentLabels | Sort-Object -Property Length -Descending | ForEach-Object { [regex]::Escape((ConvertTo-MatchText $_)) })) -join '|') + ')'
+}
+$ContentNameChars = '[^\s:、。,()\[\]「」『』【】<>/\\|]'
+$ContentWorkWords = '新築|改修|改装|改築|増築|増改築|解体|内装|外装|外構|リフォーム|リノベーション|修繕|補修|設備|電気|塗装|防水|建築|土木|造成|舗装|給排水|空調|追加|その他|工事|作業|一式|代金|費用|御請求書|ご請求書|請求書|御請求|ご請求|請求|の件|について'
+$ContentLead  = '^(?:\(仮称?\)|仮称|(?:令和|平成|R)\d{1,2}年度?|20\d\d年度?|\d{1,2}月(?:分|度)?|御請求書|ご請求書|請求書|御請求|ご請求|[:\-_・~「『【\[])'
+$ContentTrail = '(?:' + $ContentWorkWords + '|\d{1,2}月(?:分|度)?|(?:令和|平成|R)?\d{1,4}年度?|第?\d+[回期次]|分|[:\-_・~」』】\]]|\([^()]{0,10}\))$'
+
+# 内容として使えるか（数字や日付だけ、会社名、宛名、「請求書」だけ、は使わない）
+function Test-ContentOk {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return $false }
+    if ($Value.Length -lt 2) { return $false }
+    if ($Value -match '^[\d\W年月日円分度第回号]+$') { return $false }
+    if ($Value -match $CorpForm) { return $false }
+    if ($Value -match '(?:御中|殿)$') { return $false }
+    if ($Value -match '^(?:御|ご)?請求') { return $false }
+    return $true
 }
 
-# 格納するときのファイル名：会社名と月が入っていなければ、先頭に付ける（入っていれば、そのまま）
-function Get-SaveName {
-    param([string]$FileName, [string]$Company, $Month = $null)
-    $parts = @()
-    if ($Company) {
-        $core = Get-CompanyCore (ConvertTo-MatchText $Company)
-        if ($core -and (ConvertTo-MatchText $FileName).IndexOf($core, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $parts += $Company }
+# 「工事名:(仮称)山田様邸新築工事」→「山田様邸」、「〇〇民泊改修工事」→「〇〇民泊」、決めてある名前（店の名前など）があればその名前
+function Get-ShortContent {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return '' }
+    $s = ConvertTo-MatchText $Value
+    for ($n = 0; $n -lt 8; $n++) {
+        $t = $s
+        if ($ContentLabelRe) { $t = $t -replace ('^(?:御|ご)?' + $ContentLabelRe + ':?'), '' }
+        $t = $t -replace $ContentLead, ''
+        if ($t -eq $s) { break }
+        $s = $t
     }
+    if ($s.Length -lt 2) { return '' }
+    foreach ($k in $KnownContents) {
+        $kk = ConvertTo-MatchText ([string]$k)
+        if ($kk -and $s.IndexOf($kk, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return [string]$k }
+    }
+    $m = [regex]::Match($s, '^.{1,15}?様邸')
+    if ($m.Success) { return $m.Value }
+    $m = [regex]::Match($s, '^.{1,15}?民泊')
+    if ($m.Success) { return $m.Value }
+    $m = [regex]::Match($s, '^(.{1,15}?邸)(?:' + $ContentWorkWords + '|$)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    # 「〇〇ビル改修工事に伴う電気設備工事」→「〇〇ビル改修工事」まで
+    $t = $s -replace '(?:に伴う|における|に係る|に関する|に付帯する).*$', ''
+    if ($t.Length -lt 2) { $t = $s }
+    for ($n = 0; $n -lt 12; $n++) {
+        $u = $t -replace $ContentTrail, ''
+        if ($u -eq $t) { break }
+        $t = $u
+    }
+    if ($t.Length -ge 2) { $s = $t }
+    if ($s.Length -gt $ContentMaxLen) { $s = $s.Substring(0, $ContentMaxLen) }
+    return $s
+}
+
+# 文章の中から「〇〇様邸」「〇〇民泊」、決めてある名前を探す（ファイル名・件名・本文にも使う）
+function Find-ContentPattern {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $t = $Text.Normalize([Text.NormalizationForm]::FormKC)
+    $flat = $t -replace '\s+', ''
+    foreach ($k in $KnownContents) {
+        $kk = ConvertTo-MatchText ([string]$k)
+        if ($kk -and $flat.IndexOf($kk, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return [string]$k }
+    }
+    foreach ($p in @('様邸', '民泊')) {
+        foreach ($m in [regex]::Matches($t, $ContentNameChars + '{1,15}?' + $p)) {
+            # 文の途中から拾ったとき（「…お世話になっております山田様邸」など）は、文の切れ目より後だけを使う
+            $v = ([string]$m.Value) -replace '^.*(?:ます|です|ました|でした|おります|ません|下さい|ください|および|及び|ならびに|並びに|として|につき|ですが|なお|また)', ''
+            if ($v.Length -le $p.Length) { continue }
+            $c = Get-ShortContent $v
+            if (Test-ContentOk $c) { return $c }
+        }
+    }
+    return ''
+}
+
+# 請求書の文字から内容を読み取る：①「工事名」「現場名」「件名」などの見出しの後 → ②「〇〇様邸」「〇〇民泊」など
+function Find-ContentName {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $lines = @($Text -split "`n" | ForEach-Object { ((([string]$_).Normalize([Text.NormalizationForm]::FormKC)) -replace '\s+', ' ').Trim() })
+    if ($ContentLabelRe) {
+        $re = '(?:^|\s)(?:御|ご)?' + $ContentLabelRe + '\s?:?\s?(?<v>.*)$'
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $m = [regex]::Match([string]$lines[$i], $re)
+            if (-not $m.Success) { continue }
+            $v = ([string]$m.Groups['v'].Value).Trim()
+            if (-not $v -and ($i + 1) -lt $lines.Count) { $v = [string]$lines[$i + 1] }
+            if (-not $v) { continue }
+            # 値は、最初の区切り（大きな空白）まで。それで決まらなければ、次のかたまりも足す
+            $tok = @($v -split ' ' | Where-Object { $_ })
+            if ($tok.Count -eq 0) { continue }
+            $c = Get-ShortContent ([string]$tok[0])
+            if (Test-ContentOk $c) { return $c }
+            if ($tok.Count -ge 2) {
+                $c = Get-ShortContent (([string]$tok[0]) + ([string]$tok[1]))
+                if (Test-ContentOk $c) { return $c }
+            }
+        }
+    }
+    return (Find-ContentPattern $Text)
+}
+
+# 会社名から「株式会社」などを除く
+function Get-CompanyShort {
+    param([string]$Company)
+    if ([string]::IsNullOrEmpty($Company)) { return '' }
+    $c = Get-CompanyCore (ConvertTo-MatchText $Company)
+    if (-not $c) { $c = ([string]$Company).Trim() }
+    return $c
+}
+
+# 格納するときのファイル名：「会社の名前　内容.拡張子」
+#   内容が読み取れないときは「会社の名前　請求書」。会社名も内容も読み取れないときは、元のファイル名のまま
+function Get-SaveName {
+    param([string]$FileName, [string]$Company, [string]$Content, $Month = $null)
+    $comp = Get-CompanyShort $Company
+    $cont = [string]$Content
+    if (-not $comp -and -not $cont) { return $FileName }
+    if (-not $cont) { $cont = $UnknownContent }
+    $parts = @()
+    if ($comp) { $parts += $comp }
+    if ($cont -and $cont -ne $comp) { $parts += $cont }
     if ($Month -and $FileNameMonth) {
         $md = [datetime]$Month
-        if (-not (Test-NameHasMonth $FileName $md)) { $parts += $FileNameMonth.Replace('{M}', [string]$md.Month).Replace('{MM}', $md.ToString('MM')).Replace('{yyyy}', $md.ToString('yyyy')) }
+        $parts += $FileNameMonth.Replace('{M}', [string]$md.Month).Replace('{MM}', $md.ToString('MM')).Replace('{yyyy}', $md.ToString('yyyy'))
     }
-    if ($parts.Count -eq 0) { return $FileName }
-    return (Get-SafeFileName (($parts -join '_') + '_' + $FileName))
+    return (Get-SafeFileName (($parts -join $NameSep) + [IO.Path]::GetExtension((Get-SafeFileName $FileName))))
 }
 
 function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEncode([string]$s) }
@@ -771,7 +889,7 @@ try {
                         continue
                     }
                     else { continue }
-                    $attObjs += [pscustomobject]@{ Att = $att; Name = $name; Kind = $kind; Temp = ''; Size = [double]$att.Size; From = ''; HasWord = $false; Date = $null; Company = '' }
+                    $attObjs += [pscustomobject]@{ Att = $att; Name = $name; Kind = $kind; Temp = ''; Size = [double]$att.Size; From = ''; HasWord = $false; Date = $null; Company = ''; Content = '' }
                 }
                 $row.添付ファイル = (@(@($attObjs | ForEach-Object { if ($_.From) { "$($_.Name)（$($_.From) の中）" } else { $_.Name } }) + $zipNotes) -join ' / ')
                 if ($attObjs.Count -eq 0 -and $zipNotes.Count -eq 0) {
@@ -829,6 +947,7 @@ try {
                         $a.HasWord = Test-ContainsAny (ConvertTo-MatchText $text) $key2
                         $a.Date = Find-InvoiceDate $text $received
                         $a.Company = Find-IssuerCompany $text
+                        $a.Content = Find-ContentName $text
                     } catch { }
                 }
                 $attHas = @($attObjs | Where-Object { $_.HasWord }).Count -gt 0
@@ -855,6 +974,10 @@ try {
                 $mc = @($attObjs | Where-Object { $_.HasWord -and $_.Company }) | Select-Object -First 1
                 if (-not $mc) { $mc = @($attObjs | Where-Object { $_.Company }) | Select-Object -First 1 }
                 if ($mc) { $mailCompany = [string]$mc.Company }
+                # ファイル名に入れる内容（〇〇様邸 など）が添付から読み取れないときのために、件名・本文からも探しておく
+                $mailContent = ''
+                try { $mailContent = Find-ContentPattern $subject } catch { }
+                if (-not $mailContent) { try { $b2 = $body; if ($b2.Length -gt 3000) { $b2 = $b2.Substring(0, 3000) }; $mailContent = Find-ContentPattern $b2 } catch { } }
                 # 格納するのは、中に「請求書」とある添付（請求書のPDF・画像）だけ。ほかの添付は格納しない
                 #   月は、その添付から読み取った月。読み取れなければ、このメールの月（格納先と同じ）
                 $invoiceAtts = @($attObjs | Where-Object { $_.HasWord })
@@ -863,12 +986,19 @@ try {
                     if (-not $comp) { $comp = $mailCompany }
                     $fm = $invDate
                     if ($_.Date) { $fm = [datetime]$_.Date }
-                    [pscustomobject]@{ Name = (Get-SaveName $_.Name $comp $fm); Temp = $_.Temp }
+                    # 内容：その添付から読み取ったもの → 元のファイル名 → メールの件名・本文
+                    $cont = [string]$_.Content
+                    if (-not $cont) { $cont = Find-ContentPattern ([string]$_.Name) }
+                    if (-not $cont) { $cont = $mailContent }
+                    [pscustomobject]@{ Name = (Get-SaveName $_.Name $comp $cont $fm); Temp = $_.Temp; NoContent = (-not $cont) }
                 })
                 $notStored = $attObjs.Count - $invoiceAtts.Count
                 if ($row.Files.Count -gt 0) {
                     $row.格納するファイル名 = (@($row.Files | ForEach-Object { $_.Name }) -join ' / ')
                     if (-not $mailCompany) { $row.格納するファイル名 += '（会社名は読み取れず）' }
+                    if (@($row.Files | Where-Object { $_.NoContent }).Count -gt 0) {
+                        if ($mailCompany) { $row.格納するファイル名 += "（内容は読み取れず、「$($UnknownContent)」としています）" } else { $row.格納するファイル名 += '（内容も読み取れず、元のファイル名のまま）' }
+                    }
                     if ($FileNameMonth -and -not $dated) { $row.格納するファイル名 += '（月は添付から読み取れず、受信した月）' }
                     if ($notStored -gt 0) { $row.格納するファイル名 += "（請求書と確認できない添付 $notStored 件は格納しません）" }
                 } else {

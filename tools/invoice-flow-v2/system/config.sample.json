@@ -153,7 +153,14 @@
     "Root": "..\\テスト格納",
     "YearFolder": "{yyyy}",
     "MonthFolder": "{M}月",
-    "FileNameMonth": "{M}月分"
+    "FileNameMonth": ""
+  },
+  "FileName": {
+    "Separator": "\u3000",
+    "UnknownContent": "請求書",
+    "MaxContentLength": 20,
+    "ContentLabels": ["工事名称", "工事件名", "工事名", "現場名称", "現場名", "物件名称", "物件名", "案件名", "件名"],
+    "KnownContents": ["マクドナルド"]
   },
   "Check": {
     "Folder": "受信トレイ\\請求書",
