@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-01'
+$ToolVersion = '2026-12-04-02'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1363,7 +1363,8 @@ function Get-MailJudgement {
         $mc = @($attObjs | Where-Object { $_.Level -eq 'strong' -and $_.Company }) | Select-Object -First 1
         if (-not $mc) { $mc = @($attObjs | Where-Object { $_.Company }) | Select-Object -First 1 }
         if ($mc) { $mailCompany = [string]$mc.Company }
-        $row.Files = @($attObjs | ForEach-Object {
+        # 格納するのは、請求書と判断した添付（PDF・画像）だけ。ほかの添付は格納しない
+        $row.Files = @($attObjs | Where-Object { $_.Level -eq 'strong' } | ForEach-Object {
             $comp = [string]$_.Company
             if (-not $comp) { $comp = $mailCompany }
             # 月：請求書と判断した添付は、その添付から読み取った月。読み取れない添付は、このメールの月（格納先と同じ）
@@ -1373,6 +1374,8 @@ function Get-MailJudgement {
         })
         $row.格納するファイル名 = (@($row.Files | ForEach-Object { $_.Name }) -join ' / ')
         if (-not $mailCompany) { $row.格納するファイル名 += '（会社名は読み取れず）' }
+        $notStored = $attObjs.Count - @($row.Files).Count
+        if ($notStored -gt 0) { $row.格納するファイル名 += "（請求書と判断できない添付 $notStored 件は格納しません）" }
         if ($FileNameMonth -and ($row.DateSource -eq '受信した月' -or $row.DateSource -like '受信の前の月*')) { $row.格納するファイル名 += '（月は添付から読み取れず、受信日から決めた月）' }
         $row.コピー先 = $copyLabel + '\' + $row.CopyFolderName
         if ($row.CopyExists) { $row.コピー先 += '（コピー済み）' }

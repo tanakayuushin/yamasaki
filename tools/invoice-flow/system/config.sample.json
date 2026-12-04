@@ -68,7 +68,8 @@
   "Storage": {
     "Root": "..\\テスト格納",
     "YearFolder": "{yyyy}",
-    "MonthFolder": "{M}月"
+    "MonthFolder": "{M}月",
+    "FileNameMonth": "{M}月分"
   },
   "Log": {
     "Folder": "..\\結果"

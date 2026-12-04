@@ -33,6 +33,9 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 $Flow = $Config.Flow
+# 格納するファイル名に付ける月の書き方（{M} {MM} {yyyy} が使える。空にすると月を付けない。設定になければ「{M}月分」）
+$FileNameMonth = '{M}月分'
+if ($null -ne $Config.Storage -and $null -ne $Config.Storage.FileNameMonth) { $FileNameMonth = [string]$Config.Storage.FileNameMonth }
 $Sto  = $Config.Storage
 
 $PR_INTERNET_MESSAGE_ID = 'http://schemas.microsoft.com/mapi/proptag/0x1035001F'
@@ -510,14 +513,33 @@ function Find-IssuerCompany {
     if ($pick.Addr) { return '' }
     return [string]$pick.Name
 }
-# 格納するときのファイル名：会社名がファイル名に入っていなければ、先頭に「会社名_」を付ける
+# ファイル名に、その月がすでに入っているか（「10月」「2026年10月」「2026-10」「20261031」など）
+function Test-NameHasMonth {
+    param([string]$FileName, [datetime]$Month)
+    $t = ConvertTo-MatchText $FileName
+    $m = [string]$Month.Month
+    $mm = $Month.ToString('MM')
+    $y = $Month.ToString('yyyy')
+    if ($t -match ('(?<!\d)0?' + $m + '月')) { return $true }
+    if ($t -match ('(?<!\d)' + $y + '[年/._\-]?' + $mm)) { return $true }
+    if ($t -match ('(?<!\d)' + $y + '[年/._\-]' + $m + '(?!\d)')) { return $true }
+    return $false
+}
+
+# 格納するときのファイル名：会社名と月が入っていなければ、先頭に付ける（入っていれば、そのまま）
 function Get-SaveName {
-    param([string]$FileName, [string]$Company)
-    if (-not $Company) { return $FileName }
-    $core = Get-CompanyCore (ConvertTo-MatchText $Company)
-    if (-not $core) { return $FileName }
-    if ((ConvertTo-MatchText $FileName).IndexOf($core, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $FileName }
-    return (Get-SafeFileName ($Company + '_' + $FileName))
+    param([string]$FileName, [string]$Company, $Month = $null)
+    $parts = @()
+    if ($Company) {
+        $core = Get-CompanyCore (ConvertTo-MatchText $Company)
+        if ($core -and (ConvertTo-MatchText $FileName).IndexOf($core, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $parts += $Company }
+    }
+    if ($Month -and $FileNameMonth) {
+        $md = [datetime]$Month
+        if (-not (Test-NameHasMonth $FileName $md)) { $parts += $FileNameMonth.Replace('{M}', [string]$md.Month).Replace('{MM}', $md.ToString('MM')).Replace('{yyyy}', $md.ToString('yyyy')) }
+    }
+    if ($parts.Count -eq 0) { return $FileName }
+    return (Get-SafeFileName (($parts -join '_') + '_' + $FileName))
 }
 
 function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEncode([string]$s) }
@@ -833,17 +855,29 @@ try {
                 $mc = @($attObjs | Where-Object { $_.HasWord -and $_.Company }) | Select-Object -First 1
                 if (-not $mc) { $mc = @($attObjs | Where-Object { $_.Company }) | Select-Object -First 1 }
                 if ($mc) { $mailCompany = [string]$mc.Company }
-                $row.Files = @($attObjs | ForEach-Object {
+                # 格納するのは、中に「請求書」とある添付（請求書のPDF・画像）だけ。ほかの添付は格納しない
+                #   月は、その添付から読み取った月。読み取れなければ、このメールの月（格納先と同じ）
+                $invoiceAtts = @($attObjs | Where-Object { $_.HasWord })
+                $row.Files = @($invoiceAtts | ForEach-Object {
                     $comp = [string]$_.Company
                     if (-not $comp) { $comp = $mailCompany }
-                    [pscustomobject]@{ Name = (Get-SaveName $_.Name $comp); Temp = $_.Temp }
+                    $fm = $invDate
+                    if ($_.Date) { $fm = [datetime]$_.Date }
+                    [pscustomobject]@{ Name = (Get-SaveName $_.Name $comp $fm); Temp = $_.Temp }
                 })
-                $row.格納するファイル名 = (@($row.Files | ForEach-Object { $_.Name }) -join ' / ')
-                if (-not $mailCompany) { $row.格納するファイル名 += '（会社名を読み取れず、元の名前のまま）' }
+                $notStored = $attObjs.Count - $invoiceAtts.Count
+                if ($row.Files.Count -gt 0) {
+                    $row.格納するファイル名 = (@($row.Files | ForEach-Object { $_.Name }) -join ' / ')
+                    if (-not $mailCompany) { $row.格納するファイル名 += '（会社名は読み取れず）' }
+                    if ($FileNameMonth -and -not $dated) { $row.格納するファイル名 += '（月は添付から読み取れず、受信した月）' }
+                    if ($notStored -gt 0) { $row.格納するファイル名 += "（請求書と確認できない添付 $notStored 件は格納しません）" }
+                } else {
+                    $row.格納するファイル名 = '格納なし（中に「請求書」と確認できた添付がありません。メールのコピーだけ行います）'
+                }
 
                 $row.コピー先 = $copyLabel + '\' + $row.CopyFolderName
                 if ($row.CopyExists) { $row.コピー先 += '（コピー済み）' }
-                $row.格納先 = $row.DestDir
+                if ($row.Files.Count -gt 0) { $row.格納先 = $row.DestDir } else { $row.格納先 = '（格納なし）' }
                 $row.判定 = '処理する'
                 $why = @()
                 if ($bodyHas) { $why += '本文に「請求書」' }
@@ -946,7 +980,7 @@ else {
                 } else { $did += 'コピー済みのため省略' }
 
                 # 添付を格納（同じ中身のファイルがあれば入れない）
-                if (-not (Test-Path -LiteralPath $row.DestDir)) { New-Item -ItemType Directory -Path $row.DestDir -Force | Out-Null }
+                if (@($row.Files).Count -gt 0 -and -not (Test-Path -LiteralPath $row.DestDir)) { New-Item -ItemType Directory -Path $row.DestDir -Force | Out-Null }
                 $saved = 0; $same = 0
                 foreach ($f in @($row.Files)) {
                     if (Find-SameFileInFolder $row.DestDir $f.Temp) { $same++; continue }
