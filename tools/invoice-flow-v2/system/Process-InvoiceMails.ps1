@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-04'
+$ToolVersion = '2026-12-04-05'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -708,6 +708,39 @@ function Find-IssuerCompany {
     $script:IssuerScore = [int]$pick.Score
     return [string]$pick.Name
 }
+# --- ファイル名から分かること：ほかの書類（見積書・注文請書など）か、何月分か ---
+$OtherDocFileWords = @('見積', '注文請書', '請書', '注文書', '発注書', '契約書', '履歴書', '経歴書')
+if ($null -ne $Flow.OtherDocFileWords) { $OtherDocFileWords = @($Flow.OtherDocFileWords | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+# ファイル名が、ほかの書類の名前（見積書・注文請書など）で、「請求」が入っていないとき、その言葉を返す（そうでなければ空）
+function Get-OtherDocWord {
+    param([string]$FileName)
+    $fn = ConvertTo-MatchText $FileName
+    if (-not $fn) { return '' }
+    foreach ($k in @($Flow.Keyword1)) {
+        $kk = ConvertTo-MatchText ([string]$k)
+        if ($kk -and $fn.IndexOf($kk, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return '' }
+    }
+    foreach ($w in $OtherDocFileWords) {
+        $ww = ConvertTo-MatchText ([string]$w)
+        if ($ww -and $fn.IndexOf($ww, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return [string]$w }
+    }
+    return ''
+}
+# ファイル名や件名の「10月分」「11月度」「10月末締め」「11月請求書」から月を決める（受信した月か、その前の2か月の範囲だけ）
+function Find-NameMonth {
+    param([string]$Name, [datetime]$Received)
+    if ([string]::IsNullOrEmpty($Name)) { return $null }
+    $t = ConvertTo-MatchText $Name
+    foreach ($m in [regex]::Matches($t, '(?<!\d)(1[0-2]|0?[1-9])月(?:分|度|末締|締|請求|御請求|ご請求)')) {
+        $mo = [int]$m.Groups[1].Value
+        for ($k = 0; $k -le 2; $k++) {
+            $c = $Received.Date.AddDays(1 - $Received.Day).AddMonths(0 - $k)
+            if ($c.Month -eq $mo) { return $c }
+        }
+    }
+    return $null
+}
+
 # --- 会社名を決める：請求書の文字 → メール（差出人の名前・本文・件名）で確かめる → ハンコの色を消して読み直す ---
 $StampRetry = $true
 if ($null -ne $Flow.RetryWithoutStamp) { $StampRetry = [bool]$Flow.RetryWithoutStamp }
@@ -1501,6 +1534,11 @@ function Get-DocClass {
     $firstIsStrong = [bool]$first
     foreach ($w in $otherTypes) {
         $p = $t.IndexOf($w, [StringComparison]::OrdinalIgnoreCase)
+        # 「注文書番号」「契約書No」のように、ほかの書類の番号を書いただけのものは、題名とみなさない
+        while ($p -ge 0) {
+            $rest = $t.Substring($p + $w.Length, [Math]::Min(5, $t.Length - $p - $w.Length))
+            if ($rest -match '^(?:番号|の番号|no|№|ナンバー)') { $p = $t.IndexOf($w, $p + 1, [StringComparison]::OrdinalIgnoreCase) } else { break }
+        }
         if ($p -ge 0 -and $p -lt $firstPos) { $first = $w; $firstPos = $p; $firstIsStrong = $false }
     }
     $hasWeak = Test-ContainsAny $t $weakWords
@@ -1512,6 +1550,20 @@ function Get-DocClass {
     elseif (-not $first -and $hasWeak -and $evidence) { $res.Level = 'strong'; $res.Why = '添付の中に「請求」と、登録番号・金額などの記載' }
     elseif ($hasWeak) { $res.Level = 'weak'; $res.Why = '添付の中に「請求」' }
     elseif (Test-ContainsAny $fn $weakWords) { $res.Level = 'weak'; $res.Why = 'ファイル名に「請求」' }
+
+    # ファイル名で補う
+    $fnOther = Get-OtherDocWord $FileName
+    if ($fnOther) {
+        # ファイル名が「見積書」「注文請書」などで「請求」が入っていない → 請求書としては扱わない
+        #   中に「請求書」の文字があるものだけ、念のため確認に回す（注文請書の決まり文句に「請求書」とあることが多い）
+        if ($strongPos -ge 0) { $res.Level = 'weak'; $res.Why = "ファイル名は「$fnOther」だが、添付の中に「請求書」の文字もある" }
+        else { $res.Level = 'none'; $res.Why = '' }
+    }
+    elseif ($res.Level -ne 'strong' -and (Test-ContainsAny $fn $strongWords)) {
+        # ファイル名に「請求書」とある → 請求書と判断（中の文字が「注文書番号」などで紛らわしい・読み取れない場合の補い）
+        $res.Level = 'strong'
+        if ($strongPos -ge 0) { $res.Why = 'ファイル名と添付の中に「請求書」' } else { $res.Why = 'ファイル名に「請求書」（添付の中からは読み取れず）' }
+    }
     return $res
 }
 
@@ -1666,6 +1718,7 @@ function Get-MailJudgement {
     # --- 添付の入口：添付の中身で判断 ---
     if ($attObjs.Count -gt 0) {
         $read = 0
+        $readChars = 0
         $ownIssued = $false
         $mailNames = $null
         foreach ($a in $attObjs) {
@@ -1675,6 +1728,7 @@ function Get-MailJudgement {
                 $read++
                 $text = Get-AttachmentText $a.Temp $a.Kind
             }
+            if ($text) { $readChars += (ConvertTo-MatchText ([string]$text)).Length }
             $c = Get-DocClass ([string]$text) $a.Name
             $a.Level = $c.Level; $a.Why = $c.Why
             if ($text) {
@@ -1710,7 +1764,7 @@ function Get-MailJudgement {
         elseif ($textHasStrong) {
             $row.判定 = '要確認'
             if ($script:OcrMissing) { $row.理由 = '件名・本文に「請求書」とあるが、文字認識が使えず添付を確認できない' }
-            else { $row.理由 = '件名・本文に「請求書」とあるが、添付からは読み取れない' }
+            else { $row.理由 = '件名・本文に「請求書」とあるが、添付からは読み取れない（添付から読み取れた文字：' + $readChars + ' 文字）' }
         }
     }
 
@@ -1730,10 +1784,21 @@ function Get-MailJudgement {
                 $row.LinkWeak = $true
             }
         } else {
-            $row.判定 = '対象外'; $row.Listed = $CheckMode
-            if ($attObjs.Count -eq 0) { $row.理由 = '添付（PDF・画像・ZIP）がなく、請求書のリンクも見当たらない' }
-            else { $row.理由 = '添付の中にもファイル名にも「請求」がなく、請求書のリンクも見当たらない' }
-            if ($textHasWeak) { $row.理由 += '（件名・本文に「請求」はあり）' }
+            # 添付もリンクもないが、人が控えを取っているお知らせ（カードの支払い金額の確定など）は、確認に回す
+            $nw = ''
+            $subjFlat = ConvertTo-MatchText $subject
+            foreach ($w in @($Flow.NoticeSubjectKeywords | Where-Object { $_ })) {
+                $ww = ConvertTo-MatchText ([string]$w)
+                if ($ww -and $subjFlat -and $subjFlat.IndexOf($ww, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $nw = [string]$w; break }
+            }
+            if ($nw) {
+                $row.判定 = '要確認'; $row.理由 = "件名に「$nw」（支払い金額などのお知らせ。添付・リンクはありません。控えが必要か確認してください）"
+            } else {
+                $row.判定 = '対象外'; $row.Listed = $CheckMode
+                if ($attObjs.Count -eq 0) { $row.理由 = '添付（PDF・画像・ZIP）がなく、請求書のリンクも見当たらない' }
+                else { $row.理由 = '添付の中にもファイル名にも「請求」がなく、請求書のリンクも見当たらない' }
+                if ($textHasWeak) { $row.理由 += '（件名・本文に「請求」はあり）' }
+            }
         }
     }
 
@@ -1750,7 +1815,16 @@ function Get-MailJudgement {
         if ($dated) { $invDate = [datetime]$dated.Date; $row.請求日 = $invDate.ToString('yyyy/MM/dd'); $row.DateSource = '年月日' }
         elseif ($monthOnly) { $invDate = [datetime]$monthOnly.MonthDate; $row.請求日 = $invDate.ToString('yyyy/MM') + '（月だけ読み取り）'; $row.DateSource = [string]$monthOnly.MonthSource }
         else {
-            if ($Received.Day -le $FallbackPrevDay) {
+            # 添付から日付を読み取れないときは、ファイル名 → 件名 の「10月分」「11月請求書」などの月を使う
+            $nm = $null; $nmSrc = ''
+            foreach ($sa in @($attObjs | Where-Object { $_.Level -eq 'strong' })) {
+                if (-not $nm) { try { $nm = Find-NameMonth ([string]$sa.Name) $Received } catch { $nm = $null }; if ($nm) { $nmSrc = 'ファイル名の月' } }
+            }
+            if (-not $nm) { try { $nm = Find-NameMonth $subject $Received } catch { $nm = $null }; if ($nm) { $nmSrc = '件名の月' } }
+            if ($nm) {
+                $invDate = [datetime]$nm; $row.請求日 = $invDate.ToString('yyyy/MM') + '（' + $nmSrc + 'から）'; $row.DateSource = $nmSrc
+            }
+            elseif ($Received.Day -le $FallbackPrevDay) {
                 # 月初めに届いた請求書は、前の月の請求書であることが多い
                 $invDate = $Received.Date.AddDays(1 - $Received.Day).AddMonths(-1)
                 $row.請求日 = "読み取れず（受信が月初め（$FallbackPrevDay 日まで）のため、前の月で処理）"; $row.DateSource = '受信の前の月（月初めの受信）'
@@ -2270,6 +2344,7 @@ else {
                 else { $row.優先度 = '高（請求書と判断）' }
             }
             elseif ($row.判定 -eq '要確認（リンク）' -and $row.LinkWeak) { $row.優先度 = '低（リンクが請求書用かは不明）' }
+            elseif ($row.判定 -eq '要確認' -and ([string]$row.理由).StartsWith('ファイル名は「')) { $row.優先度 = '低（ファイル名が、ほかの書類）' }
             else { $row.優先度 = '中' }
         }
         $porder = @{ '高' = 0; '中' = 1; '低' = 2 }
@@ -2322,7 +2397,7 @@ else {
             Write-Host "  「$($skipCats -join '・')」あり : $cSkip 件（人が対象外と判断したメール）"
             Write-Host "  そのほかの分類項目あり : $cOther 件（確認者の名前など）"
             Write-Host '理由の多いもの（上位8つ）:'
-            foreach ($g in ($only | Group-Object { ((([string]$_.理由) -replace 'ZIPの中を確認できません：.*$', 'ZIPの中を確認できません') -replace '（リンク先：.*$', '') -replace '（[^（）]*\.[A-Za-z]{2,5}[^（）]*）', '' } | Sort-Object Count -Descending | Select-Object -First 8)) { Write-Host ("  {0} 件 : {1}" -f $g.Count, $g.Name) }
+            foreach ($g in ($only | Group-Object { (((([string]$_.理由) -replace 'ZIPの中を確認できません：.*$', 'ZIPの中を確認できません') -replace '（リンク先：.*$', '') -replace '（添付から読み取れた文字：.*$', '') -replace '（(?:[^（）]|（[^（）]*）)*\.[A-Za-z]{2,5}(?:[^（）]|（[^（）]*）)*）', '' } | Sort-Object Count -Descending | Select-Object -First 8)) { Write-Host ("  {0} 件 : {1}" -f $g.Count, $g.Name) }
             Write-Host '元のメールのフラグごと（対応ルールでは、処理したらコピー元を「完了」にする）:'
             foreach ($g in ($only | Group-Object フラグ | Sort-Object Count -Descending)) {
                 $parts = @($g.Group | Group-Object 判定 | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })

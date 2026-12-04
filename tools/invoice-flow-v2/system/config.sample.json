@@ -17,6 +17,8 @@
     ]
   },
   "Flow": {
+    "OtherDocFileWords": ["見積", "注文請書", "請書", "注文書", "発注書", "契約書", "履歴書", "経歴書"],
+    "NoticeSubjectKeywords": ["お支払い金額確定", "お振替内容確定"],
     "RetryWithoutStamp": true,
     "Keyword1": [
       "請求"

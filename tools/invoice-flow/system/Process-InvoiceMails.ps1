@@ -516,6 +516,39 @@ function Find-IssuerCompany {
     $script:IssuerScore = [int]$pick.Score
     return [string]$pick.Name
 }
+# --- ファイル名から分かること：ほかの書類（見積書・注文請書など）か、何月分か ---
+$OtherDocFileWords = @('見積', '注文請書', '請書', '注文書', '発注書', '契約書', '履歴書', '経歴書')
+if ($null -ne $Flow.OtherDocFileWords) { $OtherDocFileWords = @($Flow.OtherDocFileWords | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+# ファイル名が、ほかの書類の名前（見積書・注文請書など）で、「請求」が入っていないとき、その言葉を返す（そうでなければ空）
+function Get-OtherDocWord {
+    param([string]$FileName)
+    $fn = ConvertTo-MatchText $FileName
+    if (-not $fn) { return '' }
+    foreach ($k in @($Flow.Keyword1)) {
+        $kk = ConvertTo-MatchText ([string]$k)
+        if ($kk -and $fn.IndexOf($kk, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return '' }
+    }
+    foreach ($w in $OtherDocFileWords) {
+        $ww = ConvertTo-MatchText ([string]$w)
+        if ($ww -and $fn.IndexOf($ww, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return [string]$w }
+    }
+    return ''
+}
+# ファイル名や件名の「10月分」「11月度」「10月末締め」「11月請求書」から月を決める（受信した月か、その前の2か月の範囲だけ）
+function Find-NameMonth {
+    param([string]$Name, [datetime]$Received)
+    if ([string]::IsNullOrEmpty($Name)) { return $null }
+    $t = ConvertTo-MatchText $Name
+    foreach ($m in [regex]::Matches($t, '(?<!\d)(1[0-2]|0?[1-9])月(?:分|度|末締|締|請求|御請求|ご請求)')) {
+        $mo = [int]$m.Groups[1].Value
+        for ($k = 0; $k -le 2; $k++) {
+            $c = $Received.Date.AddDays(1 - $Received.Day).AddMonths(0 - $k)
+            if ($c.Month -eq $mo) { return $c }
+        }
+    }
+    return $null
+}
+
 # --- 会社名を決める：請求書の文字 → メール（差出人の名前・本文・件名）で確かめる → ハンコの色を消して読み直す ---
 $StampRetry = $true
 if ($null -ne $Flow.RetryWithoutStamp) { $StampRetry = [bool]$Flow.RetryWithoutStamp }
@@ -1231,6 +1264,8 @@ try {
                     try {
                         $text = Get-OcrText $tmp $a.Kind
                         $a.HasWord = Test-ContainsAny (ConvertTo-MatchText $text) $key2
+                        # ファイル名が「見積書」「注文請書」などで「請求」が入っていないものは、請求書として扱わない
+                        if ($a.HasWord -and (Get-OtherDocWord ([string]$a.Name))) { $a.HasWord = $false }
                         $a.Date = Find-InvoiceDate $text $received
                         $a.Content = Find-ContentName $text
                     } catch { }
@@ -1249,7 +1284,16 @@ try {
                 $dated = @($attObjs | Where-Object { $_.HasWord -and $_.Date }) | Select-Object -First 1
                 if (-not $dated) { $dated = @($attObjs | Where-Object { $_.Date }) | Select-Object -First 1 }
                 if ($dated) { $invDate = [datetime]$dated.Date; $row.請求日 = $invDate.ToString('yyyy/MM/dd') }
-                else { $invDate = $received; $row.請求日 = '読み取れず（受信した月で処理）' }
+                else {
+                    # 添付から日付を読み取れないときは、ファイル名 → 件名 の「10月分」「11月請求書」などの月。それもなければ受信した月
+                    $nm = $null; $nmSrc = ''
+                    foreach ($sa in @($attObjs | Where-Object { $_.HasWord })) {
+                        if (-not $nm) { try { $nm = Find-NameMonth ([string]$sa.Name) $received } catch { $nm = $null }; if ($nm) { $nmSrc = 'ファイル名の月' } }
+                    }
+                    if (-not $nm) { try { $nm = Find-NameMonth $subject $received } catch { $nm = $null }; if ($nm) { $nmSrc = '件名の月' } }
+                    if ($nm) { $invDate = [datetime]$nm; $row.請求日 = $invDate.ToString('yyyy/MM') + '（' + $nmSrc + 'から）' }
+                    else { $invDate = $received; $row.請求日 = '読み取れず（受信した月で処理）' }
+                }
 
                 $row.CopyFolderName = ([string]$Olk.CopyFolderName).Replace('{M}', [string]$invDate.Month).Replace('{MM}', $invDate.ToString('MM')).Replace('{yyyy}', $invDate.ToString('yyyy'))
                 $yearName  = ([string]$Sto.YearFolder).Replace('{yyyy}', $invDate.ToString('yyyy'))
