@@ -173,6 +173,9 @@
   "Compare": {
     "MonthsBack": 2
   },
+  "Reset": {
+    "AllItems": false
+  },
   "Log": {
     "Folder": "..\\結果"
   }

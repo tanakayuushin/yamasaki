@@ -16,7 +16,7 @@
   Windows PowerShell 5.1 と、デスクトップ版（従来の）Outlook が必要。
 #>
 [CmdletBinding()]
-param([string]$ConfigPath = '', [switch]$Check, [switch]$Compare, [switch]$Unmark)
+param([string]$ConfigPath = '', [switch]$Check, [switch]$Compare, [switch]$Unmark, [switch]$Reset)
 
 $ErrorActionPreference = 'Stop'
 
@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-06'
+$ToolVersion = '2026-12-04-07'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -746,7 +746,7 @@ $StampRetry = $true
 if ($null -ne $Flow.RetryWithoutStamp) { $StampRetry = [bool]$Flow.RetryWithoutStamp }
 $RotateRetry = $true
 if ($null -ne $Flow.RetryRotated) { $RotateRetry = [bool]$Flow.RetryRotated }
-$RotateMaxChars = 200
+$RotateMaxChars = 400
 if ($Flow.RetryRotatedMaxChars) { $RotateMaxChars = [int]$Flow.RetryRotatedMaxChars }
 $script:StampReady = $null
 $script:StampWarned = $false
@@ -975,15 +975,20 @@ function Get-StampFreeText {
 #   はっきり多く読めた向きがあれば、その文字を返す（なければ空）
 function Get-RotatedText {
     param([string]$Path, [string]$Kind, [int]$BaseLength)
+    $script:RotateInfo = ''
     if (-not $RotateRetry) { return '' }
-    $best = ''; $bestLen = 0
+    $best = ''; $bestLen = 0; $wordText = ''; $wordLen = 0
     foreach ($mode in @('rot90', 'rot270', 'rot180')) {
         $t = ''
         try { $t = [string](Get-StampFreeText $Path $Kind $mode) } catch { $t = '' }
         $len = (ConvertTo-MatchText $t).Length
         if ($len -gt $bestLen) { $best = $t; $bestLen = $len }
+        # 向きを変えたら「請求」の文字が読めた → その向きが正しい
+        if ($len -gt $wordLen -and (Test-ContainsAny $t $Flow.Keyword1)) { $wordText = $t; $wordLen = $len }
     }
-    if ($bestLen -ge ($BaseLength * 2) -and $bestLen -ge ($BaseLength + 100)) { return $best }
+    $script:RotateInfo = "向きを変えて読み直し：最大 $bestLen 文字"
+    if ($wordText) { return $wordText }
+    if ($bestLen -ge [Math]::Ceiling($BaseLength * 1.5) -and $bestLen -ge ($BaseLength + 50)) { return $best }
     return ''
 }
 
@@ -1235,7 +1240,7 @@ tr.out td{color:#7a808c}
     foreach ($r in $Rows) {
         $cls = 'out'
         if ($r.照合 -eq '一致') { $cls = 'do' } elseif ($r.照合 -like 'ツールだけ*') { $cls = 'check' } elseif ($r.照合 -like 'スキップ*') { $cls = 'skip' } elseif ($r.照合) { $cls = 'manual' }
-        elseif ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -like '要確認*') { $cls = 'check' } elseif ($r.判定 -eq '手作業で確認' -or $r.判定 -eq 'エラー') { $cls = 'manual' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
+        elseif ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -like '要確認*') { $cls = 'check' } elseif ($r.判定 -eq '手作業で確認' -or $r.判定 -eq 'エラー') { $cls = 'manual' } elseif ($r.判定 -eq 'メールを取り除く') { $cls = 'check' } elseif ($r.判定 -eq 'ファイルを取り出す') { $cls = 'skip' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
         [void]$sb.Append("<tr class=""$cls"">")
         foreach ($c in $cols) {
             $v = [string]$r.$c
@@ -1751,6 +1756,7 @@ function Get-MailJudgement {
     if ($attObjs.Count -gt 0) {
         $read = 0
         $readChars = 0
+        $rotateNote = ''
         $otherNamed = 0
         $ownIssued = $false
         $mailNames = $null
@@ -1761,9 +1767,11 @@ function Get-MailJudgement {
                 $read++
                 $text = Get-AttachmentText $a.Temp $a.Kind
                 # ほとんど読み取れない添付（横向き・逆さまのスキャンなど）は、向きを変えて読み直す（件名・本文に「請求」があるメールだけ）
-                if ($textHasWeak -and $null -ne $text) {
+                if ($textHasWeak -and $null -ne $text -and -not (Test-ContainsAny ([string]$text) $Flow.Keyword1)) {
                     $baseLen = (ConvertTo-MatchText ([string]$text)).Length
-                    if ($baseLen -lt $RotateMaxChars) { try { $rt = [string](Get-RotatedText ([string]$a.Temp) ([string]$a.Kind) $baseLen); if ($rt) { $text = $rt } } catch { } }
+                    if ($baseLen -lt $RotateMaxChars) {
+                        try { $rt = [string](Get-RotatedText ([string]$a.Temp) ([string]$a.Kind) $baseLen); if ($rt) { $text = $rt } elseif ($script:RotateInfo) { $rotateNote = '、' + $script:RotateInfo } } catch { }
+                    }
                 }
             }
             if ($text) { $readChars += (ConvertTo-MatchText ([string]$text)).Length }
@@ -1804,7 +1812,7 @@ function Get-MailJudgement {
             # （添付がすべて「見積書」「契約書」などの名前のときは、ここでは確認に回さない）
             $row.判定 = '要確認'
             if ($script:OcrMissing) { $row.理由 = '件名・本文に「請求書」とあるが、文字認識が使えず添付を確認できない' }
-            else { $row.理由 = '件名・本文に「請求書」とあるが、添付からは読み取れない（添付から読み取れた文字：' + $readChars + ' 文字）' }
+            else { $row.理由 = '件名・本文に「請求書」とあるが、添付からは読み取れない（添付から読み取れた文字：' + $readChars + ' 文字' + $rotateNote + '）' }
         }
     }
 
@@ -1955,6 +1963,248 @@ $fatal = ''
 $logDir = Resolve-LocalPath ([string]$Config.Log.Folder)
 if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss')
+
+if ($Reset) {
+    # =======================================================================
+    # リセット：このツールがコピーしたメールと、格納したファイルを取り除いて、最初からやり直せるようにする
+    #   ・さわるのは、コピー先の「○月分」フォルダの中のメールと、格納先の 年\月 フォルダの中のファイルだけ
+    #   ・元のメール（受信トレイ側）や、ほかのフォルダのメール・ファイルには、一切さわらない（開きもしない）
+    #   ・メールは Outlook の「削除済みアイテム」へ移す。ファイルは消さずに、取り出し用のフォルダへ移す（どちらも元に戻せる）
+    #   ・Reset.AllItems が false（初期値）：しるしの分類項目が付いたコピーと、そのコピーの添付と中身が同じファイルだけ
+    #   ・Reset.AllItems が true（テスト専用の場所のとき）：○月分フォルダのメールすべてと、年\月 フォルダのファイルすべて
+    # =======================================================================
+    $resetAll = $false
+    if ($null -ne $Config.Reset -and $null -ne $Config.Reset.AllItems) { $resetAll = [bool]$Config.Reset.AllItems }
+    $sameStore = (-not [string]$Olk.CopyMailbox)
+    if (-not $sameStore) {
+        # コピー先のデータファイルが、調べるメールボックスと同じ名前なら、同じ場所とみなす
+        $mainName = $mailbox
+        if (-not $mainName) { try { $mainName = [string]$ns.DefaultStore.DisplayName } catch { $mainName = '' } }
+        if ((ConvertTo-MatchText ([string]$Olk.CopyMailbox)) -eq (ConvertTo-MatchText $mainName)) { $sameStore = $true }
+    }
+    if ($resetAll -and $sameStore) {
+        Write-Host '※ コピー先が、調べるメールボックスと同じ場所にあるため、「すべて取り除く」設定（Reset.AllItems）は使いません。' -ForegroundColor Yellow
+        Write-Host '   しるしの分類項目が付いたコピーだけを対象にします。' -ForegroundColor Yellow
+        $resetAll = $false
+    }
+    if (-not [string]$Olk.CopyRoot) { Write-Host 'config.json の Outlook.CopyRoot（コピー先）が空のため、リセットできません。何も変更せずに終了します。' -ForegroundColor Red; exit 1 }
+    if (-not $resetAll -and -not $markCategory) { Write-Host 'config.json の Outlook.MarkCategory（しるしの分類項目）が空のため、このツールのコピーを見分けられません。何も変更せずに終了します。' -ForegroundColor Red; exit 1 }
+
+    # フォルダ名の決まり（{M}月分 など）を、名前の照合用の形にする
+    function ConvertTo-NamePattern {
+        param([string]$Template)
+        $p = [regex]::Escape($Template)
+        $p = $p.Replace('\{yyyy}', '\d{4}').Replace('\{MM}', '\d{2}').Replace('\{M}', '\d{1,2}')
+        return '^' + $p + '$'
+    }
+
+    # --- コピー先（Outlook）---
+    $copyMailbox = [string]$Olk.CopyMailbox
+    if (-not $copyMailbox) { $copyMailbox = $mailbox }
+    if ([string]$Olk.CopyMailbox) {
+        $storeOk = $false
+        $want = ConvertTo-MatchText $copyMailbox
+        try {
+            foreach ($top in $ns.Folders) {
+                if ((ConvertTo-MatchText ([string]$top.Name)) -eq $want) { $copyMailbox = [string]$top.Name; $storeOk = $true; break }
+            }
+        } catch { }
+        if (-not $storeOk) {
+            Write-Host "コピー先の「$copyMailbox」が Outlook に見つかりません。何も変更せずに終了します。" -ForegroundColor Red
+            exit 1
+        }
+    }
+    $copyLabel = [string]$Olk.CopyRoot
+    if ([string]$Olk.CopyMailbox) { $copyLabel = $copyMailbox + '\' + [string]$Olk.CopyRoot }
+    $copyRoot = $null
+    try { $copyRoot = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $false } catch { $copyRoot = $null }
+    $folderPat = ConvertTo-NamePattern ([string]$Olk.CopyFolderName)
+    if (-not (Test-Path -LiteralPath $TempDir)) { New-Item -ItemType Directory -Path $TempDir -Force | Out-Null }
+
+    $targets = New-Object System.Collections.Generic.List[object]
+    $keepMails = 0
+    $hashes = @{}
+    try {
+        $monthFolders = @()
+        if ($copyRoot) { foreach ($sub in $copyRoot.Folders) { if ([string]$sub.Name -match $folderPat) { $monthFolders += $sub } } }
+        foreach ($folder in $monthFolders) {
+            $folderPath = [string]$folder.FolderPath
+            $folderStore = [string]$folder.StoreID
+            Write-Host ('コピー先を確認中: ' + $copyLabel + '\' + [string]$folder.Name)
+            foreach ($ci in $folder.Items) {
+                try {
+                    if ($ci.Class -ne 43) { continue }
+                    $count++
+                    if (($count % 25) -eq 0) { Write-Progress -Activity 'コピー先のメールを確認中' -Status "$count 件目" }
+                    $cats = @(Get-CategoryList ([string]$ci.Categories))
+                    $marked = ($markCategory -and ($cats -contains $markCategory))
+                    if (-not $resetAll -and -not $marked) { $keepMails++; continue }
+                    $recv = ''
+                    try { $recv = ([datetime]$ci.ReceivedTime).ToString('yyyy/MM/dd HH:mm') } catch { }
+                    $targets.Add([pscustomobject]@{
+                        判定 = 'メールを取り除く'; 場所 = ($copyLabel + '\' + [string]$folder.Name); 名前 = [string]$ci.Subject; 受信日時 = $recv; 差出人 = [string]$ci.SenderName
+                        分類項目 = ($cats -join ', '); 結果 = ''; Kind = 'mail'; EntryID = [string]$ci.EntryID; StoreID = $folderStore; FolderPath = $folderPath; Path = ''; Rel = ''
+                    })
+                    # このコピーの添付の「指紋」を控える（格納先のファイルのうち、中身が同じものを見つけるため）
+                    if (-not $resetAll) {
+                        foreach ($att in $ci.Attachments) {
+                            try {
+                                $name = [string]$att.FileName
+                                $ext = [IO.Path]::GetExtension($name).ToLower()
+                                if ($ext -ne '.pdf' -and $ext -ne '.zip' -and ($ImageExts -notcontains $ext)) { continue }
+                                $tmp = Join-Path $TempDir ([Guid]::NewGuid().ToString('N') + '_' + (Get-SafeFileName $name))
+                                $att.SaveAsFile($tmp)
+                                if ($ext -eq '.zip') {
+                                    $zr = Expand-ZipAttachment $tmp $name
+                                    foreach ($zf in @($zr.Files)) {
+                                        try { $hashes[(Get-FileSha256 $zf.Temp)] = $true } catch { }
+                                        Remove-Item -LiteralPath $zf.Temp -Force -ErrorAction SilentlyContinue
+                                    }
+                                } else {
+                                    try { $hashes[(Get-FileSha256 $tmp)] = $true } catch { }
+                                }
+                                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                            }
+                            catch { }
+                            finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($att) } catch { } }
+                        }
+                    }
+                }
+                catch { if (Test-OutlookDisconnected $_) { throw } }
+                finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
+            }
+        }
+    }
+    catch {
+        if (Test-OutlookDisconnected $_) { $fatal = 'Outlook との接続が途中で切れました（Outlook が閉じた可能性があります）。' }
+        else { $fatal = "途中で止まりました: $($_.Exception.Message)" }
+    }
+    Write-Progress -Activity 'コピー先のメールを確認中' -Completed
+    if ($fatal) { Write-Host $fatal -ForegroundColor Red; Write-Host '何も変更せずに終了します。'; exit 1 }
+    $mailCount = $targets.Count
+    # コピー先の中でも、○月分以外のフォルダにあるものは対象にしない（数だけ数える）
+    $otherMails = 0
+    if ($copyRoot) {
+        try {
+            $monthPaths = @($monthFolders | ForEach-Object { [string]$_.FolderPath })
+            foreach ($f2 in (Get-AllFolders $copyRoot $true)) {
+                if ($monthPaths -contains [string]$f2.FolderPath) { continue }
+                try { $otherMails += [int]$f2.Items.Count } catch { }
+            }
+        } catch { }
+    }
+
+    # --- 格納先（フォルダ）---
+    $storageRoot = Resolve-LocalPath ([string]$Sto.Root)
+    if (-not (Test-Path -LiteralPath $storageRoot -PathType Container)) {
+        $found = ''
+        $parentDir = Split-Path -Parent $storageRoot
+        if ($parentDir -and (Test-Path -LiteralPath $parentDir -PathType Container)) {
+            $want = ConvertTo-MatchText (Split-Path -Leaf $storageRoot)
+            $hit = Get-ChildItem -LiteralPath $parentDir -Directory -ErrorAction SilentlyContinue | Where-Object { (ConvertTo-MatchText $_.Name) -eq $want } | Select-Object -First 1
+            if ($hit) { $found = $hit.FullName }
+        }
+        $storageRoot = $found
+    }
+    $keepFiles = 0
+    if ($storageRoot) {
+        Write-Host ('格納先を確認中: ' + $storageRoot)
+        $yearPat  = ConvertTo-NamePattern ([string]$Sto.YearFolder)
+        $monthPat = ConvertTo-NamePattern ([string]$Sto.MonthFolder)
+        foreach ($yd in @(Get-ChildItem -LiteralPath $storageRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $yearPat })) {
+            foreach ($md in @(Get-ChildItem -LiteralPath $yd.FullName -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $monthPat })) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $md.FullName -File -ErrorAction SilentlyContinue)) {
+                    $isTarget = $resetAll
+                    if (-not $isTarget) { try { $isTarget = $hashes.ContainsKey((Get-FileSha256 $f.FullName)) } catch { $isTarget = $false } }
+                    if (-not $isTarget) { $keepFiles++; continue }
+                    $targets.Add([pscustomobject]@{
+                        判定 = 'ファイルを取り出す'; 場所 = $md.FullName; 名前 = $f.Name; 受信日時 = ''; 差出人 = ''
+                        分類項目 = ''; 結果 = ''; Kind = 'file'; EntryID = ''; StoreID = ''; FolderPath = ''; Path = $f.FullName; Rel = (Join-Path $yd.Name $md.Name)
+                    })
+                }
+            }
+        }
+    } else {
+        Write-Host ('※ 格納先のフォルダが見つからないため、ファイルは対象にしません: ' + (Resolve-LocalPath ([string]$Sto.Root))) -ForegroundColor Yellow
+    }
+    $fileCount = $targets.Count - $mailCount
+
+    $rcols = @('判定', '場所', '名前', '受信日時', '差出人', '分類項目', '結果')
+    $htmlPath = Join-Path $logDir ("リセット_$stamp.html")
+    $csvPath  = Join-Path $logDir ("リセット_$stamp.csv")
+    Write-Host ''
+    Write-Host '================ リセットの予定 ================'
+    if ($resetAll) { Write-Host '対象の決め方        : テスト専用の場所として、○月分フォルダのメールすべてと、年\月 フォルダのファイルすべて（Reset.AllItems）' }
+    else { Write-Host "対象の決め方        : 分類「$markCategory」が付いたコピーと、そのコピーの添付と中身が同じファイルだけ" }
+    Write-Host "コピー先（Outlook） : $copyLabel\○月分"
+    Write-Host "  取り除くメール    : $mailCount 件（Outlook の「削除済みアイテム」へ移します）"
+    if (-not $resetAll) { Write-Host "  残すメール        : $keepMails 件（分類「$markCategory」が付いていないため、さわりません）" }
+    if ($otherMails -gt 0) { Write-Host "  ほかのフォルダ    : $otherMails 件（コピー先の中でも、○月分以外のフォルダにあるものは、さわりません）" }
+    if (-not $copyRoot) { Write-Host '  ※ コピー先のフォルダが見つかりません（まだ1通もコピーしていない場合は、このままで大丈夫です）' -ForegroundColor Yellow }
+    Write-Host "格納先（フォルダ）  : $storageRoot"
+    Write-Host "  取り出すファイル  : $fileCount 件（消さずに、取り出し用のフォルダへ移します）"
+    if (-not $resetAll) { Write-Host "  残すファイル      : $keepFiles 件（このツールのコピーの添付と同じ中身ではないため、さわりません）" }
+    Write-Host '元のメール（受信トレイ側）や、ほかのフォルダのメール・ファイルには、一切さわりません。'
+    if ($targets.Count -eq 0) {
+        Write-Host ''
+        Write-Host '取り除くものはありません。何も変更せずに終了します。'
+        exit 0
+    }
+    Write-Report $targets $htmlPath $csvPath 'リセット：予定の一覧' "取り除くメール $mailCount 件、取り出すファイル $fileCount 件です。まだ何も変更していません。" $rcols
+    try { Start-Process -FilePath $htmlPath } catch { }
+    Write-Host "予定の一覧          : $htmlPath"
+    Write-Host ''
+    $answer = Read-Host '実行する場合は reset と入力して Enter（それ以外は何もせず終了）'
+    if ($answer -ne 'reset') { Write-Host '何も変更せずに終了しました。'; exit 0 }
+
+    $backupRoot = ''
+    if ($fileCount -gt 0) { $backupRoot = Join-Path (Join-Path $storageRoot '_リセットで取り出したファイル') $stamp }
+    $i = 0
+    foreach ($r in $targets) {
+        $i++
+        Write-Progress -Activity '実行中' -Status "$i / $($targets.Count)" -PercentComplete (100 * $i / $targets.Count)
+        try {
+            if ($r.Kind -eq 'mail') {
+                $mail = $ns.GetItemFromID($r.EntryID, $r.StoreID)
+                try {
+                    # 念のため、取り除く直前にもう一度確かめる：コピー先の○月分フォルダにあること（しるしで見分けるときは、しるしがあること）
+                    $pf = ''
+                    try { $parent = $mail.Parent; $pf = [string]$parent.FolderPath; [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($parent) } catch { }
+                    if ($pf -ne $r.FolderPath) { $r.結果 = 'そのまま（確認のあとで場所が変わっていたため、さわっていません）' }
+                    elseif (-not $resetAll -and (@(Get-CategoryList ([string]$mail.Categories)) -notcontains $markCategory)) { $r.結果 = 'そのまま（しるしの分類項目がなくなっていたため、さわっていません）' }
+                    else { $mail.Delete(); $r.結果 = '完了（削除済みアイテムへ移した）' }
+                } finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($mail) } catch { } }
+            } else {
+                if (-not (Test-Path -LiteralPath $r.Path -PathType Leaf)) { $r.結果 = 'そのまま（ファイルが見つかりません）' }
+                else {
+                    $destDir = Join-Path $backupRoot $r.Rel
+                    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+                    Move-Item -LiteralPath $r.Path -Destination (Get-FreeFilePath $destDir $r.名前)
+                    $r.結果 = '完了（取り出し用のフォルダへ移した）'
+                }
+            }
+        }
+        catch { $r.結果 = 'エラー：' + $_.Exception.Message }
+    }
+    Write-Progress -Activity '実行中' -Completed
+    $okCount = @($targets | Where-Object { $_.結果 -like '完了*' }).Count
+    $ngCount = @($targets | Where-Object { $_.結果 -like 'エラー*' }).Count
+    $skCount = @($targets | Where-Object { $_.結果 -like 'そのまま*' }).Count
+    $note = "完了 $okCount 件、エラー $ngCount 件、そのまま $skCount 件。"
+    if ($backupRoot) { $note += "取り出したファイルの場所：$backupRoot" }
+    Write-Report $targets $htmlPath $csvPath 'リセット：実行結果' $note $rcols
+    Write-Host ''
+    Write-Host '================ 結果 ================'
+    Write-Host "完了     : $okCount 件" -ForegroundColor Green
+    if ($skCount -gt 0) { Write-Host "そのまま : $skCount 件（一覧の「結果」を見てください）" -ForegroundColor Yellow }
+    if ($ngCount -gt 0) { Write-Host "エラー   : $ngCount 件（一覧の「結果」を見てください）" -ForegroundColor Red }
+    Write-Host 'メールは、コピー先のデータファイルの「削除済みアイテム」にあります（戻したいときは、そこから元のフォルダへ移してください）。'
+    if ($backupRoot) { Write-Host "ファイルは、ここに移してあります（いらなければ、このフォルダごと消して大丈夫です）: $backupRoot" }
+    Write-Host "結果の一覧 : $htmlPath"
+    try { Start-Process -FilePath $htmlPath } catch { }
+    Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    exit 0
+}
 
 if ($Unmark) {
     # =======================================================================
