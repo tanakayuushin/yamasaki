@@ -30,11 +30,14 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-01-17'
+$ToolVersion = '2026-12-04-01'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
 if ($null -ne $Flow.RequireKeywordInTextToProcess) { $RequireTextWord = [bool]$Flow.RequireKeywordInTextToProcess }
+# 格納するファイル名に付ける月の書き方（{M} {MM} {yyyy} が使える。空にすると月を付けない。設定になければ「{M}月分」）
+$FileNameMonth = '{M}月分'
+if ($null -ne $Config.Storage -and $null -ne $Config.Storage.FileNameMonth) { $FileNameMonth = [string]$Config.Storage.FileNameMonth }
 # 請求日を読み取れないとき、受信した日がこの日までなら「前の月」の請求書として扱う（0 でこの扱いをやめる。設定になければ 10）
 $FallbackPrevDay = 10
 if ($null -ne $Config.InvoiceDate -and $null -ne $Config.InvoiceDate.FallbackPrevMonthUntilDay) { $FallbackPrevDay = [int]$Config.InvoiceDate.FallbackPrevMonthUntilDay }
@@ -703,13 +706,33 @@ function Find-IssuerCompany {
     return [string]$pick.Name
 }
 # 格納するときのファイル名：会社名がファイル名に入っていなければ、先頭に「会社名_」を付ける
+# ファイル名に、その月がすでに入っているか（「10月」「2026年10月」「2026-10」「20261031」など）
+function Test-NameHasMonth {
+    param([string]$FileName, [datetime]$Month)
+    $t = ConvertTo-MatchText $FileName
+    $m = [string]$Month.Month
+    $mm = $Month.ToString('MM')
+    $y = $Month.ToString('yyyy')
+    if ($t -match ('(?<!\d)0?' + $m + '月')) { return $true }
+    if ($t -match ('(?<!\d)' + $y + '[年/._\-]?' + $mm)) { return $true }
+    if ($t -match ('(?<!\d)' + $y + '[年/._\-]' + $m + '(?!\d)')) { return $true }
+    return $false
+}
+
+# 格納するときのファイル名：会社名と月が入っていなければ、先頭に付ける（入っていれば、そのまま）
 function Get-SaveName {
-    param([string]$FileName, [string]$Company)
-    if (-not $Company) { return $FileName }
-    $core = Get-CompanyCore (ConvertTo-MatchText $Company)
-    if (-not $core) { return $FileName }
-    if ((ConvertTo-MatchText $FileName).IndexOf($core, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $FileName }
-    return (Get-SafeFileName ($Company + '_' + $FileName))
+    param([string]$FileName, [string]$Company, $Month = $null)
+    $parts = @()
+    if ($Company) {
+        $core = Get-CompanyCore (ConvertTo-MatchText $Company)
+        if ($core -and (ConvertTo-MatchText $FileName).IndexOf($core, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $parts += $Company }
+    }
+    if ($Month -and $FileNameMonth) {
+        $md = [datetime]$Month
+        if (-not (Test-NameHasMonth $FileName $md)) { $parts += $FileNameMonth.Replace('{M}', [string]$md.Month).Replace('{MM}', $md.ToString('MM')).Replace('{yyyy}', $md.ToString('yyyy')) }
+    }
+    if ($parts.Count -eq 0) { return $FileName }
+    return (Get-SafeFileName (($parts -join '_') + '_' + $FileName))
 }
 
 function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEncode([string]$s) }
@@ -1343,10 +1366,14 @@ function Get-MailJudgement {
         $row.Files = @($attObjs | ForEach-Object {
             $comp = [string]$_.Company
             if (-not $comp) { $comp = $mailCompany }
-            [pscustomobject]@{ Name = (Get-SaveName $_.Name $comp); Temp = $_.Temp }
+            # 月：請求書と判断した添付は、その添付から読み取った月。読み取れない添付は、このメールの月（格納先と同じ）
+            $fm = $invDate
+            if ($_.Level -eq 'strong') { if ($_.Date) { $fm = [datetime]$_.Date } elseif ($_.MonthDate) { $fm = [datetime]$_.MonthDate } }
+            [pscustomobject]@{ Name = (Get-SaveName $_.Name $comp $fm); Temp = $_.Temp }
         })
         $row.格納するファイル名 = (@($row.Files | ForEach-Object { $_.Name }) -join ' / ')
-        if (-not $mailCompany) { $row.格納するファイル名 += '（会社名を読み取れず、元の名前のまま）' }
+        if (-not $mailCompany) { $row.格納するファイル名 += '（会社名は読み取れず）' }
+        if ($FileNameMonth -and ($row.DateSource -eq '受信した月' -or $row.DateSource -like '受信の前の月*')) { $row.格納するファイル名 += '（月は添付から読み取れず、受信日から決めた月）' }
         $row.コピー先 = $copyLabel + '\' + $row.CopyFolderName
         if ($row.CopyExists) { $row.コピー先 += '（コピー済み）' }
         $row.格納先 = $row.DestDir

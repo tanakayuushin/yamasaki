@@ -152,7 +152,8 @@
   "Storage": {
     "Root": "..\\テスト格納",
     "YearFolder": "{yyyy}",
-    "MonthFolder": "{M}月"
+    "MonthFolder": "{M}月",
+    "FileNameMonth": "{M}月分"
   },
   "Check": {
     "Folder": "受信トレイ\\請求書",
