@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-17'
+$ToolVersion = '2026-12-04-18'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1593,6 +1593,8 @@ th,td{border:1px solid #dde1e7;padding:6px 8px;text-align:left;vertical-align:to
 th{background:#eef1f5;white-space:nowrap}
 tr.do td.k{background:#e3f2e5;font-weight:700}
 tr.skip td.k{background:#fff4d6}
+tr.done td{color:#5d6473}
+tr.done td.k{background:#dfe3e8;font-weight:700}
 tr.manual td.k{background:#ffd9b3;font-weight:700}
 tr.check td.k{background:#fff1a8;font-weight:700}
 a{color:#0b57d0}td.no{white-space:nowrap;text-align:right}
@@ -1678,7 +1680,7 @@ tr.hot td.k{background:#f5b5b1;font-weight:700}
     foreach ($r in $Rows) {
         $cls = 'out'
         if ($r.照合 -eq '一致') { $cls = 'do' } elseif ($r.照合 -like 'ツールだけ*' -and ([string]$r.優先度) -like '高*') { $cls = 'hot' } elseif ($r.照合 -like 'ツールだけ*') { $cls = 'check' } elseif ($r.照合 -like 'スキップ*') { $cls = 'skip' } elseif ($r.照合) { $cls = 'manual' }
-        elseif ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -like '要確認*') { $cls = 'check' } elseif ($r.判定 -eq '手作業で確認' -or $r.判定 -eq 'エラー') { $cls = 'manual' } elseif ($r.判定 -eq 'メールを取り除く') { $cls = 'check' } elseif ($r.判定 -eq 'ファイルを取り出す') { $cls = 'skip' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
+        elseif ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -like '要確認*') { $cls = 'check' } elseif ($r.判定 -eq '手作業で確認' -or $r.判定 -eq 'エラー') { $cls = 'manual' } elseif ($r.判定 -eq 'メールを取り除く') { $cls = 'check' } elseif ($r.判定 -eq 'ファイルを取り出す') { $cls = 'skip' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' } elseif ($r.判定 -eq '処理済み') { $cls = 'done' }
         $cls += ' r'
         foreach ($fg in $fGroups) { $cls += ' ' + [string]$fg.Id + 'v' + [string]$fg.Map[(Get-FilterValue $r $fg.Col)] }
         [void]$sb.Append("<tr class=""$cls"">")
@@ -2168,10 +2170,10 @@ function Get-MailJudgement {
     $row.MessageId = Get-MessageId $Mail
     if (-not $CheckMode) {
         if ($markCategory -and $markOriginal -and ($cats -contains $markCategory)) {
-            $row.判定 = 'スキップ'; $row.理由 = "処理済み（分類「$markCategory」あり）"; return $row
+            $row.判定 = '処理済み'; $row.理由 = "前に処理したメール（分類「$markCategory」あり）"; return $row
         }
         if (-not $markOriginal -and $copied.ContainsKey($row.MessageId)) {
-            $row.判定 = 'スキップ'; $row.理由 = "処理済み（コピー先の「$($copied[$row.MessageId])」にあり）"; return $row
+            $row.判定 = '処理済み'; $row.理由 = "前に処理したメール（コピー先の「$($copied[$row.MessageId])」にコピーあり）"; return $row
         }
         $skipCat = @($cats | Where-Object { @($Olk.SkipCategories) -contains $_ }) | Select-Object -First 1
         if ($skipCat) {
@@ -2582,7 +2584,7 @@ function Resolve-ResentMails {
     foreach ($r in $Rows) {
         if (-not $r.EntryID) { continue }
         $isTodo = ($r.判定 -eq '処理する')
-        $isDone = ($r.判定 -eq 'スキップ' -and ([string]$r.理由) -like '処理済み*')
+        $isDone = ($r.判定 -eq '処理済み')
         if (-not $isTodo -and -not $isDone) { continue }
         $key = [string]$r.SenderAdr
         if (-not $key) { $key = [string]$r.差出人 }
@@ -3740,7 +3742,7 @@ else {
     # --- 予定の一覧 ---
     $htmlPath = Join-Path $logDir ("請求メール処理_$stamp.html")
     $csvPath  = Join-Path $logDir ("請求メール処理_$stamp.csv")
-    $order  = @{ '処理する' = 0; '要確認' = 1; '要確認（リンク）' = 2; '手作業で確認' = 3; 'エラー' = 4; 'スキップ' = 5; '対象外' = 6 }
+    $order  = @{ '処理する' = 0; '要確認' = 1; '要確認（リンク）' = 2; '手作業で確認' = 3; 'エラー' = 4; '処理済み' = 5; 'スキップ' = 6; '対象外' = 7 }
     $sorted = @($rows | Sort-Object @{ Expression = { $order[[string]$_.判定] } }, @{ Expression = { $_.受信日時 }; Descending = $true })
     $todo   = @($sorted | Where-Object { $_.判定 -eq '処理する' })
     $cnt = @{}
@@ -3760,6 +3762,7 @@ else {
     Write-Host "  要確認                : $($cnt['要確認']) 件（人が見て判断。自動では処理しません）" -ForegroundColor Yellow
     Write-Host "  要確認（リンク）      : $($cnt['要確認（リンク）']) 件（リンクから受け取る請求書らしきもの）" -ForegroundColor Yellow
     Write-Host "  手作業で確認          : $($cnt['手作業で確認']) 件（パスワード付きZIPなど）"
+    Write-Host "  処理済み              : $($cnt['処理済み']) 件（前に処理したメール。何もしません）"
     Write-Host "  スキップ              : $($cnt['スキップ']) 件"
     if ($cnt['エラー'] -gt 0) { Write-Host "  エラー                : $($cnt['エラー']) 件" -ForegroundColor Red }
     Write-Host "  一覧に出していない    : $hidden 件（関係なさそうなメール）"
@@ -3843,6 +3846,7 @@ else {
                         if ($markOriginal) { $did += '分類' } elseif ($copyItem) { $did += '分類（コピー先だけ）' }
                     }
                     $row.結果 = '完了（' + ($did -join '、') + '）'
+                    $row.判定 = '処理済み'     # 処理が終わったメールは、一覧の判定を「処理済み」にする
                 }
                 catch {
                     $row.結果 = 'エラー：' + $_.Exception.Message + $(if ($did.Count) { '（済：' + ($did -join '、') + '）' } else { '' })
@@ -3853,7 +3857,7 @@ else {
             $okCount = @($todo | Where-Object { $_.結果 -like '完了*' }).Count
             $ngCount = @($todo | Where-Object { $_.結果 -like 'エラー*' }).Count
             $runSec = ((Get-Date) - $runStart).TotalSeconds
-            Write-Report $sorted $htmlPath $csvPath '請求メール処理：実行結果' "処理する $($todo.Count) 件のうち、完了 $okCount 件、エラー $ngCount 件。かかった時間：調べるのに $(Format-Elapsed $scanSec)、実行に $(Format-Elapsed $runSec)。"
+            Write-Report $sorted $htmlPath $csvPath '請求メール処理：実行結果' "処理する $($todo.Count) 件のうち、完了 $okCount 件、エラー $ngCount 件。かかった時間：調べるのに $(Format-Elapsed $scanSec)、実行に $(Format-Elapsed $runSec)。処理が終わったメールは、判定が「処理済み」になっています（エラーのメールは「処理する」のまま）。"
             Write-Host ''
             Write-Host '================ 結果 ================'
             Write-Host "完了   : $okCount 件" -ForegroundColor Green
