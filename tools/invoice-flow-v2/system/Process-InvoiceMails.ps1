@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-20'
+$ToolVersion = '2026-12-04-21'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -155,8 +155,10 @@ function Wait-WinRtAction {
 
 # --- 大きな見出し（書類のいちばん上のほうにある、大きな文字の「請求書」「注文請書」など）---
 #   文字認識は、文字ごとの位置と大きさも返すので、「上のほうにあって、本文よりはっきり大きい文字」を見出しとみなす
-$UseTitle = $true
-if ($null -ne $Flow.UseTitle) { $UseTitle = [bool]$Flow.UseTitle }
+#   ※ 今は使わない（初期値 false）。実際に使ってみたところ、処理できる範囲が狭くなったため。
+#      使うときだけ、config.json の "Flow" に "UseBigTitle": true を書く（前の設定の "UseTitle" は見ない）
+$UseTitle = $false
+if ($null -ne $Flow.UseBigTitle) { $UseTitle = [bool]$Flow.UseBigTitle }
 $TitleTopRatio = 0.45      # ページの上から、この割合までにある文字だけを見る
 if ($Flow.TitleTopRatio) { $TitleTopRatio = [double]$Flow.TitleTopRatio }
 $TitleSizeRatio = 1.3      # 本文の文字の高さの、この倍より大きい文字だけを見る
@@ -3249,7 +3251,7 @@ if ($Check) {
             "処理する $($cnt['処理する'])／要確認 $($cnt['要確認'])／要確認（リンク） $($cnt['要確認（リンク）'])／手作業で確認 $($cnt['手作業で確認'])／スキップ $($cnt['スキップ'])／対象外 $($cnt['対象外'])。" +
             '「対象外」が、このツールでは取りこぼすメールです。'
     if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-    Write-Report $sorted $htmlPath $csvPath '答え合わせ：処理済みのメールを、このツールはどう判定するか' $note @('判定', '理由', 'フォルダ', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '添付ファイル', '見出し', '請求日', '格納するファイル名')
+    Write-Report $sorted $htmlPath $csvPath '答え合わせ：処理済みのメールを、このツールはどう判定するか' $note @('判定', '理由', 'フォルダ', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '添付ファイル', '見出し', '請求日', '格納するファイル名' | Where-Object { $UseTitle -or $_ -ne '見出し' })
 
     Write-Host ''
     Write-Host '================ 答え合わせ ================'
@@ -3574,7 +3576,7 @@ else {
                 "採点：$scoreText（添付で処理する $sPdf 件＋リンクの候補 $sLink 件。「採点」の列が × のメールが、足りない分です）。" +
                 "人はまだ処理していないが、請求書と思われるメールは $($hotRows.Count) 件（いちばん上の赤い表）。"
         if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル', '見出し') $hotRows "人はまだ処理していないが、請求書と思われるメール：$($hotRows.Count) 件（フラグが「なし」＝まだ手つかず。「完了」＝完了になっているが、控えが見当たらない）" @('受信日時', '差出人', '件名', '添付ファイル', 'フラグ', '分類項目', '請求日', '理由')
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル', '見出し' | Where-Object { $UseTitle -or $_ -ne '見出し' }) $hotRows "人はまだ処理していないが、請求書と思われるメール：$($hotRows.Count) 件（フラグが「なし」＝まだ手つかず。「完了」＝完了になっているが、控えが見当たらない）" @('受信日時', '差出人', '件名', '添付ファイル', 'フラグ', '分類項目', '請求日', '理由')
 
         Write-Host ''
         Write-Host '================ 照合 ================'
@@ -3617,7 +3619,7 @@ else {
         }
         # 参考：大きな見出しを、どのくらい読み取れているか
         $ttlRows = @($csorted | Where-Object { ($_.照合 -like '一致*' -or $_.照合 -like 'ツールだけ*') -and ($_.判定 -eq '処理する' -or $_.判定 -eq '要確認') -and $_.添付ファイル })
-        if ($ttlRows.Count -gt 0) {
+        if ($UseTitle -and $ttlRows.Count -gt 0) {
             Write-Host ''
             Write-Host '---- 参考：添付の大きな見出しの読み取り（添付のあるメール） ----'
             foreach ($tg in ($ttlRows | Group-Object { ([string]$_.照合 -replace '（.*$', '') + '・' + [string]$_.判定 } | Sort-Object Name)) {
