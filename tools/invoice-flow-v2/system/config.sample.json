@@ -23,6 +23,8 @@
     "RetryRotated": true,
     "UseTitle": true,
     "TitleAllowsNoTextWord": true,
+    "TitleOtherToCheck": true,
+    "RequireInvoiceTitle": false,
     "ReplaceResent": true,
     "ResendKeywords": ["再送", "再発行", "再提出", "訂正", "修正", "差替", "差し替え", "差しかえ", "改訂"],
     "ResendWithinDays": 31,

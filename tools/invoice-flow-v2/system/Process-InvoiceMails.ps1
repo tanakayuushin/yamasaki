@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-19'
+$ToolVersion = '2026-12-04-20'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -164,6 +164,15 @@ if ($Flow.TitleSizeRatio) { $TitleSizeRatio = [double]$Flow.TitleSizeRatio }
 # 大きな見出しが「請求書」の添付は、件名・本文に「請求」がないメールでも「処理する」にする
 $TitleAllowsNoTextWord = $true
 if ($null -ne $Flow.TitleAllowsNoTextWord) { $TitleAllowsNoTextWord = [bool]$Flow.TitleAllowsNoTextWord }
+# 大きな見出しが、ほかの書類（注文書・注文請書・見積書など）の添付は、請求書として扱わず「要確認」にする
+$TitleOtherToCheck = $true
+if ($null -ne $Flow.TitleOtherToCheck) { $TitleOtherToCheck = [bool]$Flow.TitleOtherToCheck }
+# true にすると、大きな見出しの「請求書」を読み取れた添付だけを処理する（読み取れない添付は、すべて「要確認」）
+$RequireInvoiceTitle = $false
+if ($null -ne $Flow.RequireInvoiceTitle) { $RequireInvoiceTitle = [bool]$Flow.RequireInvoiceTitle }
+# 見出しのときだけ、ほかの書類とみなす言葉（「注文」だけ、のような短い見出しのため）
+$TitleOtherExtra = @('注文', '発注', '納品', '領収', '受領', '契約')
+if ($Flow.TitleOtherWords) { $TitleOtherExtra = @($Flow.TitleOtherWords | Where-Object { $_ }) }
 $script:LastTitle = ''
 $script:PageTitles = @()
 $script:TitleCount = 0
@@ -183,7 +192,7 @@ function Get-TitleType {
         return $res
     }
     $bestW = ''
-    foreach ($w in @(@($Flow.OtherDocTypes) + @($Flow.OtherDocFileWords) | ForEach-Object { ConvertTo-MatchText ([string]$_) } | Where-Object { $_ })) {
+    foreach ($w in @(@($Flow.OtherDocTypes) + @($Flow.OtherDocFileWords) + @($TitleOtherExtra) | ForEach-Object { ConvertTo-MatchText ([string]$_) } | Where-Object { $_ })) {
         $p = $t.IndexOf($w, [StringComparison]::OrdinalIgnoreCase)
         if ($p -lt 0) { continue }
         if ($t.Substring($p + $w.Length) -match $notTitle) { continue }
@@ -193,7 +202,17 @@ function Get-TitleType {
     return $res
 }
 
-# 文字認識の結果（1ページ分）から、大きな見出しを探す。書類の種類の言葉（請求書・注文請書など）を含むものだけ。なければ ''
+# 1ページ分の「大きな文字の行」（タブ区切り・大きい順）から、書類の種類を表す見出し（請求書・注文請書など）を選ぶ。なければ ''
+function Get-PageTitle {
+    param([string]$Candidates)
+    foreach ($c in @(([string]$Candidates) -split "`t")) {
+        if ($c -and (Get-TitleType $c).Kind) { return [string]$c }
+    }
+    return ''
+}
+
+# 文字認識の結果（1ページ分）から、上のほうにある「大きな文字の行」を集める（大きい順に6つまで、タブ区切り）。
+#   どれが書類の見出しかは、あとで Get-PageTitle で選ぶ（言葉の一覧を変えても、読み直さずにすむように）
 function Get-OcrTitleLine {
     param($Result, [double]$PageHeight)
     if ($PageHeight -le 0) { return '' }
@@ -215,19 +234,19 @@ function Get-OcrTitleLine {
     if ($bodyHs.Count -lt 3) { return '' }
     $body = [double]$bodyHs[[int][Math]::Floor(($bodyHs.Count - 1) / 2)]
     if ($body -le 0) { return '' }
-    $best = ''; $bestH = 0.0
+    $cands = @()
     foreach ($ln in $lines) {
         # その行の中の、大きな文字だけをつなげる（同じ行の右に、小さな文字で番号などが続いていることがあるため）
         $big = @($ln.Words | Where-Object { $_.H -ge ($body * $TitleSizeRatio) -and ($_.Y + $_.H / 2) -le ($PageHeight * $TitleTopRatio) } | Sort-Object X)
         if ($big.Count -eq 0) { continue }
         $txt = ConvertTo-MatchText ((@($big | ForEach-Object { $_.Text }) -join ''))
+        $txt = $txt -replace "`t", ''
         if ($txt.Length -lt 2 -or $txt.Length -gt 16) { continue }
-        if (-not (Get-TitleType $txt).Kind) { continue }
         $bh = @($big | ForEach-Object { $_.H } | Sort-Object)
-        $h = [double]$bh[[int][Math]::Floor(($bh.Count - 1) / 2)]
-        if ($h -gt $bestH) { $best = $txt; $bestH = $h }
+        $cands += [pscustomobject]@{ Text = $txt; H = [double]$bh[[int][Math]::Floor(($bh.Count - 1) / 2)] }
     }
-    return $best
+    if ($cands.Count -eq 0) { return '' }
+    return (@($cands | Sort-Object H -Descending | Select-Object -First 6 | ForEach-Object { $_.Text }) -join "`t")
 }
 
 function Read-OcrStream {
@@ -1709,7 +1728,7 @@ function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
         フォルダ = ''; 照合 = ''; 採点 = ''; 分類項目 = ''; フラグ = ''
-        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''; ResendMark = $false; ResendSubject = $false; Replaces = @(); リンクURL = ''; 見出し = ''; 控えの分類項目 = ''
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''; ResendMark = $false; ResendSubject = $false; Replaces = @(); リンクURL = ''; 見出し = ''; 控えの分類項目 = ''; TitleState = ''
     }
 }
 
@@ -2001,7 +2020,7 @@ function Get-AttachmentText {
     try { $text = [string](Get-OcrText $Path $Kind) } catch { $text = '' }   # 読めないファイル（パスワード付きPDFなど）は空として記録
     try { [IO.File]::WriteAllText($cf, $text, (New-Object System.Text.UTF8Encoding($false))) } catch { }
     # 大きな見出しも、いっしょに記録する（ページごとに1行）
-    if ($UseTitle) { try { [IO.File]::WriteAllText((Join-Path $CacheDir ($hash + '.title.txt')), (@($script:PageTitles) -join "`n"), (New-Object System.Text.UTF8Encoding($false))) } catch { } }
+    if ($UseTitle) { try { [IO.File]::WriteAllText((Join-Path $CacheDir ($hash + '.titles.txt')), (@($script:PageTitles) -join "`n"), (New-Object System.Text.UTF8Encoding($false))) } catch { } }
     $script:OcrCount++
     if (($script:OcrCount % 20) -eq 0) { Write-Host "  添付を文字認識中... $($script:OcrCount) 件（一度読んだ添付は、次回から読み直しません）" }
     return $text
@@ -2012,7 +2031,7 @@ function Get-AttachmentTitles {
     param([string]$Path, [string]$Kind)
     if (-not $UseTitle) { return '' }
     $hash = Get-FileSha256 $Path
-    $tfile = Join-Path $CacheDir ($hash + '.title.txt')
+    $tfile = Join-Path $CacheDir ($hash + '.titles.txt')
     if (Test-Path -LiteralPath $tfile) { return [string][IO.File]::ReadAllText($tfile, [Text.Encoding]::UTF8) }
     if (-not (Initialize-Ocr)) { return '' }
     $script:PageTitles = @()
@@ -2247,6 +2266,7 @@ function Get-MailJudgement {
         $mailNames = $null
         $titleNotes = @()
         $titleInv = @{}     # 大きな見出しが「請求書」だった添付（一時ファイルの場所 → 見出しの文字）
+        $titleOther = @{}   # 大きな見出しが、ほかの書類（注文請書など）だった添付
         foreach ($a in $attObjs) {
             if ($CheckMode) { try { $row.Hashes += (Get-FileSha256 $a.Temp) } catch { } }   # 照合用：同じ添付かどうかを見分ける指紋
             $text = $null
@@ -2269,7 +2289,8 @@ function Get-MailJudgement {
             if ($UseTitle -and $text -and (Test-ContainsAny ([string]$text) $Flow.Keyword1)) {
                 try {
                     $ttl = ''; $ttlKind = ''
-                    foreach ($tl in @(([string](Get-AttachmentTitles ([string]$a.Temp) ([string]$a.Kind))) -split "`n")) {
+                    foreach ($pl in @(([string](Get-AttachmentTitles ([string]$a.Temp) ([string]$a.Kind))) -split "`n")) {
+                        $tl = Get-PageTitle ([string]$pl)
                         $tk = Get-TitleType ([string]$tl)
                         if (-not $tk.Kind) { continue }
                         if (-not $ttl) { $ttl = [string]$tl; $ttlKind = [string]$tk.Kind }
@@ -2279,8 +2300,17 @@ function Get-MailJudgement {
                         $titleNotes += ([string]$a.Name + '：「' + $ttl + '」')
                         if ($ttlKind -eq 'invoice') { $titleInv[[string]$a.Temp] = [string]$ttl }
                         if ($ttlKind -eq 'invoice' -and $a.Level -ne 'strong') { $a.Level = 'strong'; $a.Why = "いちばん上の大きな見出しが「$ttl」" }
+                        if ($ttlKind -eq 'other') {
+                            # 見出しが、注文書・注文請書・見積書など：請求書としては扱わず、確認に回す
+                            $titleOther[[string]$a.Temp] = [string]$ttl
+                            if ($TitleOtherToCheck -and $a.Level -eq 'strong') { $a.Level = 'weak'; $a.Why = "いちばん上の大きな見出しが「$ttl」（請求書ではない書類のようです）" }
+                        }
                     } else { $titleNotes += ([string]$a.Name + '：（見つからず）') }
                 } catch { }
+            }
+            # 設定で「大きな見出しの請求書だけを処理する」にしているとき：見出しを読み取れない添付は、確認に回す
+            if ($RequireInvoiceTitle -and $a.Level -eq 'strong' -and -not $titleInv.ContainsKey([string]$a.Temp)) {
+                $a.Level = 'weak'; $a.Why = '大きな見出しの「請求書」を読み取れない（' + [string]$a.Why + '）'
             }
             if ($text) {
                 # 自社が出した請求書（控えなど）は、自動では処理せず確認に回す
@@ -2298,6 +2328,7 @@ function Get-MailJudgement {
             try { $a.Company = Resolve-Company ([string]$text) $senderAdr $mailNames ([string]$a.Temp) ([string]$a.Kind) ($a.Level -eq 'strong'); $a.CompanyFrom = [string]$script:CompanyFrom; $a.CompanyWeak = [bool]$script:CompanyWeak; $a.CompanyAlt = [string]$script:CompanyAlt; $a.CompanyAltFrom = [string]$script:CompanyAltFrom } catch { }
         }
         $row.見出し = ($titleNotes -join ' / ')
+        if ($titleInv.Count -gt 0) { $row.TitleState = '請求書' } elseif ($titleOther.Count -gt 0) { $row.TitleState = 'ほかの書類' } elseif ($titleNotes.Count -gt 0) { $row.TitleState = '見つからず' }
         $strong = @($attObjs | Where-Object { $_.Level -eq 'strong' })
         $weak   = @($attObjs | Where-Object { $_.Level -eq 'weak' })
         if ($strong.Count -gt 0) {
@@ -3583,6 +3614,17 @@ else {
         if ($sPdf -gt 0) {
             $sMonth = @($csorted | Where-Object { $_.採点 -eq '○（添付）' -and [string]$_.CopyFolderName -eq [string]$_.フォルダ }).Count
             Write-Host "  参考：①のうち、月のフォルダも人と同じ : $sMonth 件（$sPdf 件中）"
+        }
+        # 参考：大きな見出しを、どのくらい読み取れているか
+        $ttlRows = @($csorted | Where-Object { ($_.照合 -like '一致*' -or $_.照合 -like 'ツールだけ*') -and ($_.判定 -eq '処理する' -or $_.判定 -eq '要確認') -and $_.添付ファイル })
+        if ($ttlRows.Count -gt 0) {
+            Write-Host ''
+            Write-Host '---- 参考：添付の大きな見出しの読み取り（添付のあるメール） ----'
+            foreach ($tg in ($ttlRows | Group-Object { ([string]$_.照合 -replace '（.*$', '') + '・' + [string]$_.判定 } | Sort-Object Name)) {
+                $tparts = @($tg.Group | Group-Object { if ($_.TitleState) { [string]$_.TitleState } else { '調べていない' } } | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" })
+                Write-Host ("  {0} : {1} 件（見出し：{2}）" -f $tg.Name, $tg.Count, ($tparts -join '、'))
+            }
+            Write-Host '  （「調べていない」は、添付の中に「請求」の文字がないもの。「見つからず」は、大きな見出しを読み取れなかったもの）'
         }
         # 人はまだ処理していないが、請求書と思われるメール（1通ずつ）
         Write-Host ''
