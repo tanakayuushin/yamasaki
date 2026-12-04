@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-09'
+$ToolVersion = '2026-12-04-10'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -69,6 +69,19 @@ function Test-ContainsAny {
     }
     return $false
 }
+
+# かかった時間の表示用（始めた時刻と、秒数を「3 分 12 秒」の形にする関数）
+$script:StartTime = Get-Date
+function Format-Elapsed {
+    param([double]$Seconds)
+    $sec = [int][Math]::Floor([Math]::Max(0, $Seconds))
+    if ($sec -lt 60) { return ([string]$sec + ' 秒') }
+    $min = [int][Math]::Floor($sec / 60)
+    if ($min -lt 60) { return ('{0} 分 {1} 秒' -f $min, ($sec % 60)) }
+    return ('{0} 時間 {1} 分 {2} 秒' -f [int][Math]::Floor($min / 60), ($min % 60), ($sec % 60))
+}
+# 始めてから今までの秒数
+function Get-ElapsedSeconds { return ((Get-Date) - $script:StartTime).TotalSeconds }
 
 function ConvertTo-MatchText {
     param([string]$s)
@@ -2384,9 +2397,11 @@ if ($Reset) {
     Write-Report $targets $htmlPath $csvPath 'リセット：予定の一覧' "取り除くメール $mailCount 件、取り出すファイル $fileCount 件です。まだ何も変更していません。" $rcols
     try { Start-Process -FilePath $htmlPath } catch { }
     Write-Host "予定の一覧          : $htmlPath"
+    Write-Host ("かかった時間        : " + (Format-Elapsed (Get-ElapsedSeconds)) + "（調べ終わるまで）")
     Write-Host ''
     $answer = Read-Host '実行する場合は reset と入力して Enter（それ以外は何もせず終了）'
     if ($answer -ne 'reset') { Write-Host '何も変更せずに終了しました。'; exit 0 }
+    $runStart = Get-Date
 
     $backupRoot = ''
     if ($fileCount -gt 0) { $backupRoot = Join-Path (Join-Path $storageRoot '_リセットで取り出したファイル') $stamp }
@@ -2432,6 +2447,7 @@ if ($Reset) {
     Write-Host 'メールは、コピー先のデータファイルの「削除済みアイテム」にあります（戻したいときは、そこから元のフォルダへ移してください）。'
     if ($backupRoot) { Write-Host "ファイルは、ここに移してあります（いらなければ、このフォルダごと消して大丈夫です）: $backupRoot" }
     Write-Host "結果の一覧 : $htmlPath"
+    Write-Host ("かかった時間 : 実行に " + (Format-Elapsed ((Get-Date) - $runStart).TotalSeconds))
     try { Start-Process -FilePath $htmlPath } catch { }
     Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     exit 0
@@ -2522,11 +2538,13 @@ if ($Unmark) {
     Write-Report $rows $htmlPath $csvPath '分類を外す：予定の一覧' "分類「$markCategory」が付いているメール $($rows.Count) 件です。まだ何も変更していません。" $ucols
     try { Start-Process -FilePath $htmlPath } catch { }
     Write-Host "一覧 : $htmlPath"
+    Write-Host ("かかった時間 : " + (Format-Elapsed (Get-ElapsedSeconds)))
     Write-Host ''
     Write-Host "この $($rows.Count) 件のメールから、分類「$markCategory」だけを外します（ほかの分類項目は残します）。"
     Write-Host "分類項目の一覧（色を決める一覧）にも「$markCategory」があれば、そこからも消します。"
     $answer = Read-Host '実行する場合は yes と入力して Enter（それ以外は何もせず終了）'
     if ($answer -ne 'yes') { Write-Host '何も変更せずに終了しました。'; exit 0 }
+    $runStart = Get-Date
     $i = 0
     foreach ($r in $rows) {
         $i++
@@ -2553,6 +2571,7 @@ if ($Unmark) {
     if ($ngCount -gt 0) { Write-Host "エラー : $ngCount 件（一覧の「結果」を見てください）" -ForegroundColor Red }
     if ($listNote) { Write-Host $listNote }
     Write-Host "結果の一覧 : $htmlPath"
+    Write-Host ("かかった時間 : 実行に " + (Format-Elapsed ((Get-Date) - $runStart).TotalSeconds))
     try { Start-Process -FilePath $htmlPath } catch { }
     exit 0
 }
@@ -2623,6 +2642,7 @@ if ($Check) {
     if ($script:OcrMissing) { Write-Host ("※ 文字認識が使えないため、添付の中身は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
     if ($fatal) { Write-Host "※ $fatal" -ForegroundColor Red }
     Write-Host "一覧 : $htmlPath"
+    Write-Host ("かかった時間 : " + (Format-Elapsed (Get-ElapsedSeconds)))
     try { Start-Process -FilePath $htmlPath } catch { }
 }
 else {
@@ -3025,6 +3045,7 @@ else {
         if ($script:OcrMissing) { Write-Host ("※ 文字認識が使えないため、添付の中身は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
         if ($fatal) { Write-Host "※ $fatal" -ForegroundColor Red }
         Write-Host "一覧 : $htmlPath"
+        Write-Host ("かかった時間 : " + (Format-Elapsed (Get-ElapsedSeconds)))
         try { Start-Process -FilePath $htmlPath } catch { }
     }
     else {
@@ -3040,7 +3061,8 @@ else {
     foreach ($k in $order.Keys) { $cnt[$k] = @($sorted | Where-Object { $_.判定 -eq $k }).Count }
     $cols = @('判定', '理由', '受信日時', '差出人', '件名', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果')
 
-    $note = "調べたメール $count 件。処理する $($todo.Count) 件／要確認 $($cnt['要確認']) 件／要確認（リンク） $($cnt['要確認（リンク）']) 件／手作業で確認 $($cnt['手作業で確認']) 件。" +
+    $scanSec = Get-ElapsedSeconds
+    $note = "かかった時間 $(Format-Elapsed $scanSec)。調べたメール $count 件。処理する $($todo.Count) 件／要確認 $($cnt['要確認']) 件／要確認（リンク） $($cnt['要確認（リンク）']) 件／手作業で確認 $($cnt['手作業で確認']) 件。" +
             "関係なさそうなメール $hidden 件は、一覧に出していません。まだ何も変更していません。"
     if ($fatal) { $note = "$fatal ここまでの分を表示しています。" + $note }
     Write-Report $sorted $htmlPath $csvPath '請求メール処理：予定の一覧（まだ実行していません）' $note $cols
@@ -3065,6 +3087,7 @@ else {
     Write-Host "格納先（フォルダ）      : $storageRoot\<年>\<月>"
     if ($markOriginal) { Write-Host "付ける分類項目          : $markCategory（コピー元とコピー先）" } else { Write-Host "付ける分類項目          : $markCategory（コピー先だけ）" }
     Write-Host "予定の一覧              : $htmlPath"
+    Write-Host ("かかった時間            : " + (Format-Elapsed $scanSec) + "（メールを調べ終わるまで）")
     try { Start-Process -FilePath $htmlPath } catch { }
 
     if ($todo.Count -eq 0) {
@@ -3080,6 +3103,7 @@ else {
         Write-Host "「処理する」の $($todo.Count) 件について、メールのコピー・添付の格納・分類項目の設定を行います。" -ForegroundColor Cyan
         $answer = Read-Host '実行する場合は yes と入力して Enter（それ以外は何もせず終了）'
         if ($answer -eq 'yes') {
+            $runStart = Get-Date
             # -------------------------------------------------------------------
             # 3. 実行（コピー → 格納 → 分類項目）
             # -------------------------------------------------------------------
@@ -3131,12 +3155,14 @@ else {
             $done = $true
             $okCount = @($todo | Where-Object { $_.結果 -like '完了*' }).Count
             $ngCount = @($todo | Where-Object { $_.結果 -like 'エラー*' }).Count
-            Write-Report $sorted $htmlPath $csvPath '請求メール処理：実行結果' "処理する $($todo.Count) 件のうち、完了 $okCount 件、エラー $ngCount 件。"
+            $runSec = ((Get-Date) - $runStart).TotalSeconds
+            Write-Report $sorted $htmlPath $csvPath '請求メール処理：実行結果' "処理する $($todo.Count) 件のうち、完了 $okCount 件、エラー $ngCount 件。かかった時間：調べるのに $(Format-Elapsed $scanSec)、実行に $(Format-Elapsed $runSec)。"
             Write-Host ''
             Write-Host '================ 結果 ================'
             Write-Host "完了   : $okCount 件" -ForegroundColor Green
             if ($ngCount -gt 0) { Write-Host "エラー : $ngCount 件（一覧の「結果」を見てください）" -ForegroundColor Red }
             Write-Host "結果の一覧 : $htmlPath"
+            Write-Host ("かかった時間 : 実行に " + (Format-Elapsed $runSec) + "（調べるのに " + (Format-Elapsed $scanSec) + "、合わせて " + (Format-Elapsed ($scanSec + $runSec)) + "）")
             try { Start-Process -FilePath $htmlPath } catch { }
         }
         else {
