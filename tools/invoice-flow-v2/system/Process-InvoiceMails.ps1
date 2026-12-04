@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-10'
+$ToolVersion = '2026-12-04-11'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -770,6 +770,59 @@ function Find-NameMonth {
     return $null
 }
 
+# --- 再送・訂正版への差し替え ---
+#   同じ差出人から、あとで「再送」「訂正」などと書かれた同じ請求書が届いたときは、古いほうは格納せず、新しいほうだけにする
+#   （古いメールは「スキップ」。すでに格納してある古いファイルは、消さずに「差し替え前」フォルダへ移す）
+$ReplaceResent = $true
+if ($null -ne $Flow.ReplaceResent) { $ReplaceResent = [bool]$Flow.ReplaceResent }
+$ResendWords = @('再送', '再発行', '再提出', '訂正', '修正', '差替', '差し替え', '差しかえ', '改訂')
+if ($Flow.ResendKeywords) { $ResendWords = @($Flow.ResendKeywords | Where-Object { $_ }) }
+$ResendDays = 31
+if ($Flow.ResendWithinDays) { $ResendDays = [int]$Flow.ResendWithinDays }
+$ReplacedFolderName = '差し替え前'
+if ($Sto.ReplacedFolder) { $ReplacedFolderName = [string]$Sto.ReplacedFolder }
+# 件名・ファイル名の先頭の「再）」「【再】」「(再)」
+$ResendLead = '(?i)^\s*(?:(?:RE|FW|FWD)\s*:\s*)*[\(【\[]?再[\)】\]]'
+
+# 「再送」「訂正」などの言葉があるか
+function Test-ResendMark {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    $t = $Text.Normalize([Text.NormalizationForm]::FormKC)
+    if ($t -match $ResendLead) { return $true }
+    foreach ($w in $ResendWords) {
+        if (-not $w) { continue }
+        $ww = ([string]$w).Normalize([Text.NormalizationForm]::FormKC)
+        if ($t.IndexOf($ww, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    return $false
+}
+
+# 同じ請求書かどうかを比べるための名前（「再送」「訂正」などの言葉・かっこ・空白を取り除いたもの）
+function Get-ResendKey {
+    param([string]$Name, [bool]$IsFile)
+    if ([string]::IsNullOrEmpty($Name)) { return '' }
+    $t = [string]$Name
+    if ($IsFile) { try { $t = [IO.Path]::GetFileNameWithoutExtension($t) } catch { } }
+    $t = $t.Normalize([Text.NormalizationForm]::FormKC)
+    $t = $t -replace '(?i)^\s*(?:(?:RE|FW|FWD)\s*:\s*)+', ''
+    $t = $t -replace '^\s*[\(【\[]?再[\)】\]]', ''
+    foreach ($w in $ResendWords) {
+        if (-not $w) { continue }
+        $ww = ([string]$w).Normalize([Text.NormalizationForm]::FormKC)
+        $t = $t -replace ([regex]::Escape($ww) + '(?:版|分|済み?)?'), ''
+    }
+    $t = $t -replace '\(\d\)\s*$', ''
+    $t = $t -replace '[\s_\-\(\)\[\]【】「」『』<>.,、。:;!?・]', ''
+    return $t.ToLower()
+}
+
+# 一覧の行の受信日時（文字）を日時にする
+function Get-RowTime {
+    param($Row)
+    try { return [datetime]::ParseExact([string]$Row.受信日時, 'yyyy/MM/dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) } catch { return [datetime]::MinValue }
+}
+
 # --- 会社名を決める：請求書の文字 → メール（差出人の名前・本文・件名）で確かめる → ハンコの色を消して読み直す ---
 $StampRetry = $true
 if ($null -ne $Flow.RetryWithoutStamp) { $StampRetry = [bool]$Flow.RetryWithoutStamp }
@@ -1443,7 +1496,7 @@ function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
         フォルダ = ''; 照合 = ''; 分類項目 = ''; フラグ = ''
-        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''; ResendMark = $false; ResendSubject = $false; Replaces = @()
     }
 }
 
@@ -1872,6 +1925,13 @@ function Get-MailJudgement {
     $textHasWeak   = Test-ContainsAny "$subject`n$body" $Flow.Keyword1
     $textHasStrong = Test-ContainsAny "$subject`n$body" $Flow.Keyword2
     if ($textHasWeak) { $row.TextWord = 'あり' } else { $row.TextWord = 'なし' }
+    # 「再送」「訂正」などの言葉（件名、または本文のはじめ）。再送・訂正版への差し替えの判断に使う
+    try {
+        $resendHead = [string]$body
+        if ($resendHead.Length -gt 300) { $resendHead = $resendHead.Substring(0, 300) }
+        $row.ResendSubject = [bool](Test-ResendMark $subject)
+        $row.ResendMark = ($row.ResendSubject -or [bool](Test-ResendMark $resendHead))
+    } catch { }
 
     # --- 飛ばすもの ---
     $cats = @(Get-CategoryList ([string]$Mail.Categories))
@@ -2177,6 +2237,168 @@ function Repair-ProjectCompany {
     return $fixed
 }
 
+# 再送・訂正版への差し替え（調べたメール全体を見て）
+#   同じ差出人の2通（古い A、新しい B）で、B に「再送」「訂正」などの言葉があり、添付が「同じ請求書の別の版」と言えるとき：
+#     ・A がまだ処理前      → A のその添付は格納しない（添付がなくなれば A は「スキップ」。コピーもしない）
+#     ・A は処理済み、B が今回 → 前に格納した A のファイルを「差し替え前」フォルダへ移す（消さない）。A のメールのコピーには触らない
+#   「同じ請求書の別の版」＝ 中身は違い、かつ
+#     ① 元のファイル名が（「再送」「訂正」などを除いて）同じ。ただし「請求書.pdf」のようなありふれた名前は、格納するファイル名も同じときだけ
+#     ② ファイル名が違うときは、件名が（同じく除いて）同じで、どちらのメールも請求書の添付が1つ、かつ件名かファイル名に「再送」などがあるとき
+$script:ResentCache = @{}
+$script:ResentHash = @{}
+function Get-ResentFiles {
+    param($Row, [bool]$IsTodo)
+    $key = [string]$Row.EntryID
+    if ($script:ResentCache.ContainsKey($key)) { return }
+    $list = @()
+    if ($IsTodo) {
+        $idx = 0
+        foreach ($f in @($Row.Files)) {
+            $h = ''
+            try { $h = Get-FileSha256 $f.Temp } catch { }
+            $list += [pscustomobject]@{ OrgName = [string]$f.OrgName; Name = [string]$f.Name; Hash = $h; DestDir = [string]$Row.DestDir; Idx = $idx }
+            $idx++
+        }
+    } else {
+        # 処理済みのメールは、添付を調べ直す（文字認識の結果は保存してあるものを使うので、時間はかからない）
+        $mail = $null; $jr = $null
+        try {
+            if ($Row.StoreID) { $mail = $ns.GetItemFromID($Row.EntryID, $Row.StoreID) } else { $mail = $ns.GetItemFromID($Row.EntryID) }
+            $jr = Get-MailJudgement $mail ([datetime]$mail.ReceivedTime) ([string]$Row.StoreID) $true
+            if ($jr.判定 -eq '処理する') {
+                foreach ($f in @($jr.Files)) {
+                    $h = ''
+                    try { $h = Get-FileSha256 $f.Temp } catch { }
+                    $list += [pscustomobject]@{ OrgName = [string]$f.OrgName; Name = [string]$f.Name; Hash = $h; DestDir = [string]$jr.DestDir; Idx = -1 }
+                }
+            }
+        } catch { }
+        finally {
+            if ($jr) { foreach ($t in @($jr.Temps)) { if ($t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue } } }
+            if ($mail) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($mail) } catch { } }
+        }
+    }
+    $script:ResentCache[$key] = $list
+}
+function Resolve-ResentMails {
+    param($Rows)
+    if (-not $ReplaceResent) { return 0 }
+    $script:ResentCache = @{}
+    $changed = 0
+    # 差出人ごとに、「処理する」と「処理済み」のメールをまとめる
+    $groups = @{}
+    $todoSet = @{}
+    foreach ($r in $Rows) {
+        if (-not $r.EntryID) { continue }
+        $isTodo = ($r.判定 -eq '処理する')
+        $isDone = ($r.判定 -eq 'スキップ' -and ([string]$r.理由) -like '処理済み*')
+        if (-not $isTodo -and -not $isDone) { continue }
+        $key = [string]$r.SenderAdr
+        if (-not $key) { $key = [string]$r.差出人 }
+        if (-not $key) { continue }
+        if (-not $groups.ContainsKey($key)) { $groups[$key] = New-Object System.Collections.Generic.List[object] }
+        $groups[$key].Add($r)
+        if ($isTodo) { $todoSet[[string]$r.EntryID] = $true }
+    }
+    $dropped = @{}    # 古いメール（処理前）の EntryID → 格納しないことにした添付（Files の中の番号）
+    foreach ($key in @($groups.Keys)) {
+        $list = @($groups[$key] | Sort-Object { Get-RowTime $_ })
+        if ($list.Count -lt 2) { continue }
+        if (@($list | Where-Object { $todoSet.ContainsKey([string]$_.EntryID) }).Count -eq 0) { continue }
+        for ($bi = $list.Count - 1; $bi -ge 1; $bi--) {
+            $b = $list[$bi]
+            $tb = Get-RowTime $b
+            $bTodo = $todoSet.ContainsKey([string]$b.EntryID)
+            for ($ai = $bi - 1; $ai -ge 0; $ai--) {
+                $a = $list[$ai]
+                $ta = Get-RowTime $a
+                $aTodo = $todoSet.ContainsKey([string]$a.EntryID)
+                if (-not $aTodo -and -not $bTodo) { continue }
+                if ($ta -eq [datetime]::MinValue -or $tb -le $ta) { continue }
+                if (($tb - $ta).TotalDays -gt $ResendDays) { continue }
+                Get-ResentFiles $b $bTodo
+                $filesB = @($script:ResentCache[[string]$b.EntryID])
+                if ($filesB.Count -eq 0) { continue }
+                # 新しいほうに「再送」「訂正」などの言葉がなければ、調べない
+                $nameMark = (@($filesB | Where-Object { Test-ResendMark ([string]$_.OrgName) }).Count -gt 0)
+                if (-not $b.ResendMark -and -not $nameMark) { continue }
+                Get-ResentFiles $a $aTodo
+                $filesA = @($script:ResentCache[[string]$a.EntryID])
+                if ($filesA.Count -eq 0) { continue }
+                foreach ($fb in $filesB) {
+                    $fbMark = [bool](Test-ResendMark ([string]$fb.OrgName))
+                    if (-not $b.ResendMark -and -not $fbMark) { continue }
+                    $kb = Get-ResendKey ([string]$fb.OrgName) $true
+                    foreach ($fa in $filesA) {
+                        if (-not $fa.Hash -or -not $fb.Hash -or $fa.Hash -eq $fb.Hash) { continue }
+                        $ka = Get-ResendKey ([string]$fa.OrgName) $true
+                        $same = $false
+                        if ($ka -and $ka -eq $kb) {
+                            if ($ka.Length -lt 4 -or $ka -match '^(?:御|ご)?請求書?$') { $same = ([string]$fa.Name -eq [string]$fb.Name) } else { $same = $true }
+                        }
+                        elseif ($filesA.Count -eq 1 -and $filesB.Count -eq 1 -and ($b.ResendSubject -or $fbMark)) {
+                            $sa = Get-ResendKey ([string]$a.件名) $false
+                            $sb = Get-ResendKey ([string]$b.件名) $false
+                            if ($sa.Length -ge 4 -and $sa -eq $sb) { $same = $true }
+                        }
+                        if (-not $same) { continue }
+                        $newer = $tb.ToString('M/d HH:mm') + '「' + [string]$b.件名 + '」'
+                        if ($aTodo) {
+                            # 古いほうは、まだ処理前：その添付は格納しない
+                            $ak = [string]$a.EntryID
+                            if (-not $dropped.ContainsKey($ak)) { $dropped[$ak] = [pscustomobject]@{ Row = $a; Idx = @(); Newer = $newer } }
+                            if (@($dropped[$ak].Idx) -notcontains [int]$fa.Idx) { $dropped[$ak].Idx = @($dropped[$ak].Idx) + [int]$fa.Idx }
+                        }
+                        elseif ($bTodo) {
+                            # 古いほうは、処理済み：前に格納したファイル（中身が同じもの）を探して、「差し替え前」へ移す予定にする
+                            $oldPath = ''
+                            foreach ($dir in @(([string]$fa.DestDir), ([string]$b.DestDir)) | Select-Object -Unique) {
+                                if ($oldPath -or -not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+                                foreach ($sf in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue)) {
+                                    try { if ((Get-FileSha256 $sf.FullName) -eq $fa.Hash) { $oldPath = $sf.FullName; break } } catch { }
+                                }
+                            }
+                            if ($oldPath -and (@($b.Replaces) -notcontains $oldPath)) {
+                                $b.Replaces = @($b.Replaces) + $oldPath
+                                $b.格納するファイル名 = [string]$b.格納するファイル名 + '（前に格納した「' + (Split-Path -Leaf $oldPath) + '」は、この再送・訂正版と入れ替えます。古いファイルは消さずに「' + $ReplacedFolderName + '」フォルダへ移します）'
+                                $changed++
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    # 古いメール（処理前）から、格納しない添付を外す
+    foreach ($ak in @($dropped.Keys)) {
+        $d = $dropped[$ak]
+        $a = $d.Row
+        $all = @($a.Files)
+        $oldNames = (@($all | ForEach-Object { $_.Name }) -join ' / ')
+        $keep = @(); $gone = @()
+        for ($fi = 0; $fi -lt $all.Count; $fi++) {
+            if (@($d.Idx) -contains $fi) {
+                $gone += [string]$all[$fi].OrgName
+                if ($all[$fi].Temp) { Remove-Item -LiteralPath $all[$fi].Temp -Force -ErrorAction SilentlyContinue }
+            } else { $keep += $all[$fi] }
+        }
+        $a.Files = $keep
+        if ($keep.Count -eq 0) {
+            $a.判定 = 'スキップ'
+            $a.理由 = 'あとから再送・訂正版が届いているため、このメールは処理しません（新しいほう：' + $d.Newer + '）'
+            $a.コピー先 = ''; $a.格納先 = ''; $a.格納するファイル名 = ''
+            foreach ($t in @($a.Temps)) { if ($t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue } }
+        } else {
+            $newNames = (@($keep | ForEach-Object { $_.Name }) -join ' / ')
+            $txt = [string]$a.格納するファイル名
+            if ($oldNames -and $txt.StartsWith($oldNames)) { $txt = $newNames + $txt.Substring($oldNames.Length) }
+            $a.格納するファイル名 = $txt + '（「' + ($gone -join '」「') + '」は、あとから再送・訂正版が届いているため格納しません。新しいほう：' + $d.Newer + '）'
+        }
+        $changed++
+    }
+    return $changed
+}
+
 # ---------------------------------------------------------------------------
 # 1. Outlook に接続
 # ---------------------------------------------------------------------------
@@ -2357,14 +2579,20 @@ if ($Reset) {
         $monthPat = ConvertTo-NamePattern ([string]$Sto.MonthFolder)
         foreach ($yd in @(Get-ChildItem -LiteralPath $storageRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $yearPat })) {
             foreach ($md in @(Get-ChildItem -LiteralPath $yd.FullName -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $monthPat })) {
-                foreach ($f in @(Get-ChildItem -LiteralPath $md.FullName -File -ErrorAction SilentlyContinue)) {
-                    $isTarget = $resetAll
-                    if (-not $isTarget) { try { $isTarget = $hashes.ContainsKey((Get-FileSha256 $f.FullName)) } catch { $isTarget = $false } }
-                    if (-not $isTarget) { $keepFiles++; continue }
-                    $targets.Add([pscustomobject]@{
-                        判定 = 'ファイルを取り出す'; 場所 = $md.FullName; 名前 = $f.Name; 受信日時 = ''; 差出人 = ''
-                        分類項目 = ''; 結果 = ''; Kind = 'file'; EntryID = ''; StoreID = ''; FolderPath = ''; Path = $f.FullName; Rel = (Join-Path $yd.Name $md.Name)
-                    })
+                # 月のフォルダの直下と、その中の「差し替え前」フォルダ（再送・訂正版と入れ替えた古いファイル）
+                $resetDirs = @([pscustomobject]@{ Dir = $md.FullName; Rel = (Join-Path $yd.Name $md.Name) })
+                $replacedDir = Join-Path $md.FullName $ReplacedFolderName
+                if (Test-Path -LiteralPath $replacedDir -PathType Container) { $resetDirs += [pscustomobject]@{ Dir = $replacedDir; Rel = (Join-Path (Join-Path $yd.Name $md.Name) $ReplacedFolderName) } }
+                foreach ($rd in $resetDirs) {
+                    foreach ($f in @(Get-ChildItem -LiteralPath $rd.Dir -File -ErrorAction SilentlyContinue)) {
+                        $isTarget = $resetAll
+                        if (-not $isTarget) { try { $isTarget = $hashes.ContainsKey((Get-FileSha256 $f.FullName)) } catch { $isTarget = $false } }
+                        if (-not $isTarget) { $keepFiles++; continue }
+                        $targets.Add([pscustomobject]@{
+                            判定 = 'ファイルを取り出す'; 場所 = $rd.Dir; 名前 = $f.Name; 受信日時 = ''; 差出人 = ''
+                            分類項目 = ''; 結果 = ''; Kind = 'file'; EntryID = ''; StoreID = ''; FolderPath = ''; Path = $f.FullName; Rel = $rd.Rel
+                        })
+                    }
                 }
             }
         }
@@ -3051,6 +3279,9 @@ else {
     else {
     # --- 会社名の確かめ（メール全体を見て） ---
     try { [void](Repair-ProjectCompany $rows) } catch { }
+    # --- 再送・訂正版への差し替え（メール全体を見て） ---
+    $resentCount = 0
+    if (-not $fatal) { try { $resentCount = [int](Resolve-ResentMails $rows) } catch { $resentCount = 0 } }
     # --- 予定の一覧 ---
     $htmlPath = Join-Path $logDir ("請求メール処理_$stamp.html")
     $csvPath  = Join-Path $logDir ("請求メール処理_$stamp.csv")
@@ -3077,6 +3308,7 @@ else {
     Write-Host "  スキップ              : $($cnt['スキップ']) 件"
     if ($cnt['エラー'] -gt 0) { Write-Host "  エラー                : $($cnt['エラー']) 件" -ForegroundColor Red }
     Write-Host "  一覧に出していない    : $hidden 件（関係なさそうなメール）"
+    if ($resentCount -gt 0) { Write-Host "  再送・訂正版への差し替え : $resentCount 件（古いほうは格納しません。一覧の「理由」「格納するファイル名」に書いています）" -ForegroundColor Cyan }
     if ($script:OcrCount -gt 0) { Write-Host "（今回、新しく文字認識した添付 : $($script:OcrCount) 件）" }
     if ($script:OcrMissing) { Write-Host ("※ 文字認識が使えないため、添付の中身は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
     if ($script:VendorListNote) { Write-Host ("※ " + $script:VendorListNote + "（会社名は、読み取ったままの表記で付けます）") -ForegroundColor Yellow }
@@ -3131,6 +3363,15 @@ else {
                     # 添付を格納（同じ中身のファイルがあれば入れない）
                     if (-not (Test-Path -LiteralPath $row.DestDir)) { New-Item -ItemType Directory -Path $row.DestDir -Force | Out-Null }
                     $saved = 0; $same = 0
+                    # 再送・訂正版のときは、前に格納した古いファイルを「差し替え前」フォルダへ移してから入れる（消さない）
+                    $movedOld = 0
+                    foreach ($old in @($row.Replaces)) {
+                        if (-not $old -or -not (Test-Path -LiteralPath $old -PathType Leaf)) { continue }
+                        $oldDir = Join-Path (Split-Path -Parent $old) $ReplacedFolderName
+                        if (-not (Test-Path -LiteralPath $oldDir)) { New-Item -ItemType Directory -Path $oldDir -Force | Out-Null }
+                        Move-Item -LiteralPath $old -Destination (Get-FreeFilePath $oldDir (Split-Path -Leaf $old))
+                        $movedOld++
+                    }
                     foreach ($f in @($row.Files)) {
                         if (Find-SameFileInFolder $row.DestDir $f.Temp) { $same++; continue }
                         Copy-Item -LiteralPath $f.Temp -Destination (Get-FreeFilePath $row.DestDir $f.Name)
@@ -3138,6 +3379,7 @@ else {
                     }
                     $did += "格納 $saved 件"
                     if ($same -gt 0) { $did += "同じファイルがあり省略 $same 件" }
+                    if ($movedOld -gt 0) { $did += "古いファイルを「$ReplacedFolderName」へ $movedOld 件" }
 
                     # しるしの分類項目（コピー元とコピー先）
                     if ($markCategory) {
