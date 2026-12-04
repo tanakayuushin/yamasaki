@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-18'
+$ToolVersion = '2026-12-04-19'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -161,6 +161,9 @@ $TitleTopRatio = 0.45      # ページの上から、この割合までにある
 if ($Flow.TitleTopRatio) { $TitleTopRatio = [double]$Flow.TitleTopRatio }
 $TitleSizeRatio = 1.3      # 本文の文字の高さの、この倍より大きい文字だけを見る
 if ($Flow.TitleSizeRatio) { $TitleSizeRatio = [double]$Flow.TitleSizeRatio }
+# 大きな見出しが「請求書」の添付は、件名・本文に「請求」がないメールでも「処理する」にする
+$TitleAllowsNoTextWord = $true
+if ($null -ne $Flow.TitleAllowsNoTextWord) { $TitleAllowsNoTextWord = [bool]$Flow.TitleAllowsNoTextWord }
 $script:LastTitle = ''
 $script:PageTitles = @()
 $script:TitleCount = 0
@@ -2243,6 +2246,7 @@ function Get-MailJudgement {
         $ownIssued = $false
         $mailNames = $null
         $titleNotes = @()
+        $titleInv = @{}     # 大きな見出しが「請求書」だった添付（一時ファイルの場所 → 見出しの文字）
         foreach ($a in $attObjs) {
             if ($CheckMode) { try { $row.Hashes += (Get-FileSha256 $a.Temp) } catch { } }   # 照合用：同じ添付かどうかを見分ける指紋
             $text = $null
@@ -2273,6 +2277,7 @@ function Get-MailJudgement {
                     }
                     if ($ttl) {
                         $titleNotes += ([string]$a.Name + '：「' + $ttl + '」')
+                        if ($ttlKind -eq 'invoice') { $titleInv[[string]$a.Temp] = [string]$ttl }
                         if ($ttlKind -eq 'invoice' -and $a.Level -ne 'strong') { $a.Level = 'strong'; $a.Why = "いちばん上の大きな見出しが「$ttl」" }
                     } else { $titleNotes += ([string]$a.Name + '：（見つからず）') }
                 } catch { }
@@ -2298,8 +2303,12 @@ function Get-MailJudgement {
         if ($strong.Count -gt 0) {
             $row.判定 = '処理する'; $row.理由 = "$($strong[0].Why)（$($strong[0].Name)）"
             if (-not $textHasWeak) {
-                # 件名・本文に「請求」がないメールは、添付が請求書に見えても自動では処理しない（人が見て判断する）
-                if ($RequireTextWord) { $row.判定 = '要確認'; $row.理由 += '。件名・本文に「請求」がないため、自動では処理しません' }
+                # 件名・本文に「請求」がないメールは、添付が請求書に見えても自動では処理しない（人が見て判断する）。
+                # ただし、添付のいちばん上に大きく「請求書」と書いてあるものは、請求書とみて処理する
+                $bigTitle = $null
+                if ($TitleAllowsNoTextWord) { $bigTitle = @($strong | Where-Object { $titleInv.ContainsKey([string]$_.Temp) }) | Select-Object -First 1 }
+                if ($bigTitle) { $row.理由 = "いちばん上の大きな見出しが「$($titleInv[[string]$bigTitle.Temp])」（$($bigTitle.Name)）。件名・本文に「請求」はないが、大きな見出しで請求書と判断" }
+                elseif ($RequireTextWord) { $row.判定 = '要確認'; $row.理由 += '。件名・本文に「請求」がないため、自動では処理しません' }
                 else { $row.理由 += '。件名・本文に「請求」はなし' }
             }
         }
