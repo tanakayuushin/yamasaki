@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-21'
+$ToolVersion = '2026-12-04-22'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -173,7 +173,7 @@ if ($null -ne $Flow.TitleOtherToCheck) { $TitleOtherToCheck = [bool]$Flow.TitleO
 $RequireInvoiceTitle = $false
 if ($null -ne $Flow.RequireInvoiceTitle) { $RequireInvoiceTitle = [bool]$Flow.RequireInvoiceTitle }
 # 見出しのときだけ、ほかの書類とみなす言葉（「注文」だけ、のような短い見出しのため）
-$TitleOtherExtra = @('注文', '発注', '納品', '領収', '受領', '契約')
+$TitleOtherExtra = @('注文', '発注')   # 「契約」「納品」などは入れない（請求書の用紙にも、大きな文字で書かれていることがあるため）
 if ($Flow.TitleOtherWords) { $TitleOtherExtra = @($Flow.TitleOtherWords | Where-Object { $_ }) }
 $script:LastTitle = ''
 $script:PageTitles = @()
