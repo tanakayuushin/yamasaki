@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-05'
+$ToolVersion = '2026-12-04-06'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -744,6 +744,10 @@ function Find-NameMonth {
 # --- 会社名を決める：請求書の文字 → メール（差出人の名前・本文・件名）で確かめる → ハンコの色を消して読み直す ---
 $StampRetry = $true
 if ($null -ne $Flow.RetryWithoutStamp) { $StampRetry = [bool]$Flow.RetryWithoutStamp }
+$RotateRetry = $true
+if ($null -ne $Flow.RetryRotated) { $RotateRetry = [bool]$Flow.RetryRotated }
+$RotateMaxChars = 200
+if ($Flow.RetryRotatedMaxChars) { $RotateMaxChars = [int]$Flow.RetryRotatedMaxChars }
 $script:StampReady = $null
 $script:StampWarned = $false
 # メールの文章用：「株式会社〇〇の山田です。」のように、文の途中に出てくる会社名
@@ -882,17 +886,18 @@ function Initialize-StampFilter {
     } catch { }
     return $script:StampReady
 }
-# ハンコ（赤い色）を消した画像にしてから、1ページ目の文字を読み直す。使えないときは空
+# 1ページ目を、画像を直してから読み直す。使えないときは空
+#   Mode：stamp ＝ ハンコ（赤い色）を消す／rot90・rot180・rot270 ＝ 向きを変える（横向き・逆さまのスキャン用）
 function Get-StampFreeText {
-    param([string]$Path, [string]$Kind)
-    if (-not $StampRetry) { return '' }
+    param([string]$Path, [string]$Kind, [string]$Mode = 'stamp')
+    if ($Mode -eq 'stamp' -and -not $StampRetry) { return '' }
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return '' }
     if (-not (Initialize-Ocr)) { return '' }
     if (-not (Initialize-StampFilter)) { return '' }
     $cf = ''
     if ($CacheDir) {
         try {
-            $cf = Join-Path $CacheDir ((Get-FileSha256 $Path) + '.stamp.txt')
+            $cf = Join-Path $CacheDir ((Get-FileSha256 $Path) + '.' + $Mode + '.txt')
             if (Test-Path -LiteralPath $cf) { return [string][IO.File]::ReadAllText($cf, [Text.Encoding]::UTF8) }
         } catch { $cf = '' }
     }
@@ -932,11 +937,14 @@ function Get-StampFreeText {
                 elseif ($o -eq 8) { $src.RotateFlip([System.Drawing.RotateFlipType]::Rotate270FlipNone) }
             }
         } catch { }
+        if ($Mode -eq 'rot90') { $src.RotateFlip([System.Drawing.RotateFlipType]::Rotate90FlipNone) }
+        elseif ($Mode -eq 'rot180') { $src.RotateFlip([System.Drawing.RotateFlipType]::Rotate180FlipNone) }
+        elseif ($Mode -eq 'rot270') { $src.RotateFlip([System.Drawing.RotateFlipType]::Rotate270FlipNone) }
         $dst = New-Object System.Drawing.Bitmap($src.Width, $src.Height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
         $g = [System.Drawing.Graphics]::FromImage($dst)
         $g.Clear([System.Drawing.Color]::White)
         $attr = New-Object System.Drawing.Imaging.ImageAttributes
-        $attr.SetColorMatrix($script:StampMatrix)
+        if ($Mode -eq 'stamp') { $attr.SetColorMatrix($script:StampMatrix) }
         $rect = New-Object System.Drawing.Rectangle(0, 0, $src.Width, $src.Height)
         $g.DrawImage($src, $rect, 0, 0, $src.Width, $src.Height, [System.Drawing.GraphicsUnit]::Pixel, $attr)
         $g.Dispose(); $g = $null
@@ -947,7 +955,7 @@ function Get-StampFreeText {
         $text = ''
         if (-not $script:StampWarned) {
             $script:StampWarned = $true
-            Write-Host ("※ ハンコの色を消した読み直しができない添付がありました（そのまま続けます）: " + $_.Exception.Message) -ForegroundColor Yellow
+            Write-Host ("※ 画像を直して読み直すこと（ハンコの色を消す・向きを変える）ができない添付がありました（そのまま続けます）: " + $_.Exception.Message) -ForegroundColor Yellow
         }
     } finally {
         if ($g) { try { $g.Dispose() } catch { } }
@@ -961,6 +969,22 @@ function Get-StampFreeText {
     }
     if ($cf -and -not $failed) { try { [IO.File]::WriteAllText($cf, $text, (New-Object System.Text.UTF8Encoding($false))) } catch { } }
     return $text
+}
+
+# 文字をほとんど読み取れない添付は、横向き・逆さまにスキャンされていることがあるので、向きを変えて読み直す
+#   はっきり多く読めた向きがあれば、その文字を返す（なければ空）
+function Get-RotatedText {
+    param([string]$Path, [string]$Kind, [int]$BaseLength)
+    if (-not $RotateRetry) { return '' }
+    $best = ''; $bestLen = 0
+    foreach ($mode in @('rot90', 'rot270', 'rot180')) {
+        $t = ''
+        try { $t = [string](Get-StampFreeText $Path $Kind $mode) } catch { $t = '' }
+        $len = (ConvertTo-MatchText $t).Length
+        if ($len -gt $bestLen) { $best = $t; $bestLen = $len }
+    }
+    if ($bestLen -ge ($BaseLength * 2) -and $bestLen -ge ($BaseLength + 100)) { return $best }
+    return ''
 }
 
 # 業者一覧があれば、一覧の表記にそろえる（一覧を使わない版では、読み取ったまま）
@@ -1042,7 +1066,9 @@ if ($ContentLabels.Count -gt 0) {
 }
 $ContentNameChars = '[^\s:、。,()\[\]「」『』【】<>/\\|]'
 $ContentWorkWords = '新築|改修|改装|改築|増築|増改築|解体|内装|外装|外構|リフォーム|リノベーション|修繕|補修|設備|電気|塗装|防水|建築|土木|造成|舗装|給排水|空調|追加|その他|工事|作業|一式|代金|費用|御請求書|ご請求書|請求書|御請求|ご請求|請求|の件|について'
-$ContentLead  = '^(?:\(仮称?\)|仮称|(?:令和|平成|R)\d{1,2}年度?|20\d\d年度?|\d{1,2}月(?:分|度)?|御請求書|ご請求書|請求書|御請求|ご請求|[:\-_・~「『【\[])'
+$BigCities = '札幌|仙台|さいたま|千葉|横浜|川崎|相模原|新潟|静岡|浜松|名古屋|京都|大阪|堺|神戸|岡山|広島|北九州|福岡|熊本'
+# 頭に付く「(仮称)」「令和8年度」「10月分」「請求書」や、住所（○○県○○市、○○市○○区）は、内容の名前から除く
+$ContentLead  = '^(?:\(仮称?\)|仮称|(?:令和|平成|R)\d{1,2}年度?|20\d\d年度?|\d{1,2}月(?:分|度)?|御請求書|ご請求書|請求書|御請求|ご請求|(?:' + $Prefectures + ')(?:[^市区町村]{1,5}[市町村])?|(?:' + $BigCities + ')市[^市区]{1,4}区|[:\-_・~「『【\[])'
 $ContentTrail = '(?:' + $ContentWorkWords + '|\d{1,2}月(?:分|度)?|(?:令和|平成|R)?\d{1,4}年度?|第?\d+[回期次]|分|[:\-_・~」』】\]]|\([^()]{0,10}\))$'
 
 # 内容として使えるか（数字や日付だけ、会社名、宛名、「請求書」だけ、は使わない）
@@ -1053,6 +1079,7 @@ function Test-ContentOk {
     if ($Value -match '^[\d\W年月日円分度第回号]+$') { return $false }
     if ($Value -match $CorpForm) { return $false }
     if ($Value -match '(?:御中|殿)$') { return $false }
+    foreach ($o in $OwnCores) { if ($o -and $Value.IndexOf([string]$o, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $false } }   # 自社の名前は、内容ではない
     if ($Value -match '^(?:御|ご)?請求') { return $false }
     return $true
 }
@@ -1069,6 +1096,8 @@ function Get-ShortContent {
         if ($t -eq $s) { break }
         $s = $t
     }
+    # 「〇〇株式会社工場新築工事」→「〇〇工場新築工事」（内容の名前には「株式会社」などを入れない）
+    $s = $s -replace $CorpForm, ''
     if ($s.Length -lt 2) { return '' }
     foreach ($k in $KnownContents) {
         $kk = ConvertTo-MatchText ([string]$k)
@@ -1128,6 +1157,7 @@ function Find-ContentName {
             $v = ([string]$m.Groups['v'].Value).Trim()
             if (-not $v -and ($i + 1) -lt $lines.Count) { $v = [string]$lines[$i + 1] }
             if (-not $v) { continue }
+            if ($v -match '御中') { continue }   # 宛名の行は、内容ではない
             # 値は、最初の区切り（大きな空白）まで。それで決まらなければ、次のかたまりも足す
             $tok = @($v -split ' ' | Where-Object { $_ })
             if ($tok.Count -eq 0) { continue }
@@ -1161,6 +1191,8 @@ function Get-SaveName {
     if (-not $cont) { $cont = $UnknownContent }
     $parts = @()
     if ($comp) { $parts += $comp }
+    # 内容が会社名と同じとき（件名に会社名が書いてあっただけ、など）は、内容は読み取れなかったものとして扱う
+    if ($cont -and $comp -and ($cont -eq $comp -or $comp.Contains($cont) -or $cont.Contains($comp))) { $cont = $UnknownContent }
     if ($cont -and $cont -ne $comp) { $parts += $cont }
     if ($Month -and $FileNameMonth) {
         $md = [datetime]$Month
@@ -1261,7 +1293,7 @@ function Get-InvoiceLinks {
             }
         }
     }
-    return ,$found.ToArray()
+    return $found.ToArray()
 }
 
 # ---------------------------------------------------------------------------
@@ -1719,6 +1751,7 @@ function Get-MailJudgement {
     if ($attObjs.Count -gt 0) {
         $read = 0
         $readChars = 0
+        $otherNamed = 0
         $ownIssued = $false
         $mailNames = $null
         foreach ($a in $attObjs) {
@@ -1727,8 +1760,14 @@ function Get-MailJudgement {
             if ($read -lt [int]$Flow.MaxAttachmentsToRead -and [double]$a.Size -le [double]$Flow.MaxFileMB * 1MB) {
                 $read++
                 $text = Get-AttachmentText $a.Temp $a.Kind
+                # ほとんど読み取れない添付（横向き・逆さまのスキャンなど）は、向きを変えて読み直す（件名・本文に「請求」があるメールだけ）
+                if ($textHasWeak -and $null -ne $text) {
+                    $baseLen = (ConvertTo-MatchText ([string]$text)).Length
+                    if ($baseLen -lt $RotateMaxChars) { try { $rt = [string](Get-RotatedText ([string]$a.Temp) ([string]$a.Kind) $baseLen); if ($rt) { $text = $rt } } catch { } }
+                }
             }
             if ($text) { $readChars += (ConvertTo-MatchText ([string]$text)).Length }
+            if (Get-OtherDocWord ([string]$a.Name)) { $otherNamed++ }
             $c = Get-DocClass ([string]$text) $a.Name
             $a.Level = $c.Level; $a.Why = $c.Why
             if ($text) {
@@ -1761,7 +1800,8 @@ function Get-MailJudgement {
             if ($ownIssued) { $row.理由 = "$($weak[0].Why)（$($weak[0].Name)）。受け取った請求書かどうか確認してください" }
             else { $row.理由 = "$($weak[0].Why)（$($weak[0].Name)）。請求書かどうか確認してください" }
         }
-        elseif ($textHasStrong) {
+        elseif ($textHasStrong -and $otherNamed -lt $attObjs.Count) {
+            # （添付がすべて「見積書」「契約書」などの名前のときは、ここでは確認に回さない）
             $row.判定 = '要確認'
             if ($script:OcrMissing) { $row.理由 = '件名・本文に「請求書」とあるが、文字認識が使えず添付を確認できない' }
             else { $row.理由 = '件名・本文に「請求書」とあるが、添付からは読み取れない（添付から読み取れた文字：' + $readChars + ' 文字）' }
