@@ -3193,7 +3193,17 @@ else {
             if ($sk -like '一致*') {
                 if ($sr.判定 -eq '処理する') { $sr.採点 = '○（添付）' }
                 elseif ($sr.判定 -eq '要確認（リンク）') { $sr.採点 = '○（リンク）' }
-                else { $sr.採点 = '×（' + [string]$sr.判定 + '）'; $scoreRest += $sr }
+                else {
+                    # 足りない分は、わけを書く（添付でもリンクでもないもの／読み取れなかったもの など）
+                    $sy = [string]$sr.理由
+                    if ($sr.判定 -eq '手作業で確認') { $sw = '手作業で確認：パスワード付きZIPなど、中を見られない' }
+                    elseif ($sy -like '*添付・リンクはありません*') { $sw = 'お知らせ：添付もリンクもないメール' }
+                    elseif ($sy -like '*添付からは読み取れない*') { $sw = '添付の文字を読み取れない' }
+                    elseif ($sy -like '*自動では処理しません*') { $sw = '件名・本文に「請求」がない' }
+                    elseif ($sy.StartsWith('ファイル名は「')) { $sw = 'ファイル名が、ほかの書類' }
+                    else { $sw = [string]$sr.判定 }
+                    $sr.採点 = '×（' + $sw + '）'; $scoreRest += $sr
+                }
             }
             elseif ($sk -like '取りこぼし*') { $sr.採点 = '×（取りこぼし）'; $scoreRest += $sr }
             elseif ($sk -like 'スキップ*') { $sr.採点 = '×（スキップ）'; $scoreRest += $sr }
@@ -3251,6 +3261,7 @@ else {
             }
         }
         if ($nGone -gt 0) { Write-Host "  （元のメールが見つからない $nGone 件は、ツールでは調べられないので、採点から除いています）" }
+        Write-Host "  参考：「要確認」「手作業で確認」も含めて、ツールが拾えているメール : $nMatch 件（$sBase 件中。まったく拾えていない「取りこぼし」は $nMiss 件）"
         if ($sPdf -gt 0) {
             $sMonth = @($csorted | Where-Object { $_.採点 -eq '○（添付）' -and [string]$_.CopyFolderName -eq [string]$_.フォルダ }).Count
             Write-Host "  参考：①のうち、月のフォルダも人と同じ : $sMonth 件（$sPdf 件中）"
