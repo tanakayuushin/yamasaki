@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-14'
+$ToolVersion = '2026-12-04-15'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1468,7 +1468,24 @@ function Write-Report {
     param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @(), $TopRows = @(), [string]$TopTitle = '', [string[]]$TopCols = @())
     $cols = @($Cols)
     if ($cols.Count -eq 0) { $cols = @('判定', '理由', '受信日時', '差出人', '件名', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果') }
-    $Rows | Select-Object $cols | Export-Csv -LiteralPath $CsvPath -NoTypeInformation -Encoding UTF8
+    # メールを開くための番号（メールの行に、上から順に付ける）
+    $noMap = @{}
+    $idLines = New-Object System.Collections.Generic.List[string]
+    $no = 0
+    foreach ($r in $Rows) {
+        $eid = [string]$r.EntryID
+        if (-not $eid -or $noMap.ContainsKey($eid)) { continue }
+        $no++
+        $noMap[$eid] = $no
+        $idLines.Add(([string]$no + "`t" + $eid + "`t" + [string]$r.StoreID))
+    }
+    $hasNo = ($noMap.Count -gt 0)
+    # CSV：一覧の列に加えて、「番号」（メールを開く.bat で使う）と、「リンクURL」（メールの中の、請求書を受け取るリンク）を載せる
+    $csvCols = @()
+    if ($hasNo) { $csvCols += @{ Name = '番号'; Expression = { $ce = [string]$_.EntryID; if ($ce -and $noMap.ContainsKey($ce)) { $noMap[$ce] } else { '' } } } }
+    $csvCols += $cols
+    if (@($Rows | Where-Object { $_.リンクURL }).Count -gt 0) { $csvCols += 'リンクURL' }
+    $Rows | Select-Object $csvCols | Export-Csv -LiteralPath $CsvPath -NoTypeInformation -Encoding UTF8
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append(@'
 <!doctype html>
@@ -1496,21 +1513,10 @@ tr.hot td.k{background:#f5b5b1;font-weight:700}
 </style></head><body>
 '@)
     [void]$sb.Append("<h1>$(ConvertTo-HtmlText $Title)</h1><p class=""note"">$(ConvertTo-HtmlText $Note)</p>")
-    # メールを開くための番号（メールの行に、上から順に付ける）。番号と、Outlook での場所を、一覧と同じ名前の .ids ファイルに控える
-    $noMap = @{}
-    $idLines = New-Object System.Collections.Generic.List[string]
-    $no = 0
-    foreach ($r in $Rows) {
-        $eid = [string]$r.EntryID
-        if (-not $eid -or $noMap.ContainsKey($eid)) { continue }
-        $no++
-        $noMap[$eid] = $no
-        $idLines.Add(([string]$no + "`t" + $eid + "`t" + [string]$r.StoreID))
-    }
-    $hasNo = ($noMap.Count -gt 0)
+    # 番号と、Outlook での場所を、一覧と同じ名前の .ids ファイルに控える
     if ($hasNo) {
         try { [System.IO.File]::WriteAllLines([IO.Path]::ChangeExtension($HtmlPath, '.ids'), $idLines.ToArray(), (New-Object System.Text.UTF8Encoding($false))) } catch { }
-        [void]$sb.Append('<p class="note">番号か件名をクリックすると、そのメールが Outlook で開きます（はじめに1回だけ「リンクを使えるようにする.bat」が必要です）。クリックで開けないときは、「メールを開く.bat」で番号を入力してください。</p>')
+        [void]$sb.Append('<p class="note">番号か件名をクリックすると、そのメールが Outlook で開きます（はじめに1回だけ「リンクを使えるようにする.bat」が必要です）。クリックで開けないときは、「メールを開く.bat」で番号を入力してください。メールの中の、請求書を受け取るリンクの URL は、同じ名前の CSV の「リンクURL」の列にあります。</p>')
     }
     # いちばん上に出す、別の表（照合：人はまだ処理していないが、請求書と思われるメール）
     $topList = @($TopRows)
@@ -1564,7 +1570,7 @@ function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
         フォルダ = ''; 照合 = ''; 採点 = ''; 分類項目 = ''; フラグ = ''
-        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''; ResendMark = $false; ResendSubject = $false; Replaces = @()
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''; ResendMark = $false; ResendSubject = $false; Replaces = @(); リンクURL = ''
     }
 }
 
@@ -2144,6 +2150,10 @@ function Get-MailJudgement {
             $hosts = @($links | ForEach-Object { try { ([Uri]$_).Host.ToLower() -replace '\.', '[.]' } catch { } } | Where-Object { $_ } | Select-Object -Unique -First 5)
             $row.判定 = '要確認（リンク）'
             $strongLinks = @($links | Where-Object { Test-StrongLink $_ $body $htmlBody })
+            # CSV に載せる、リンクの URL そのもの（請求書用らしいリンクがあればそれ。なければ見つかったリンク。5つまで）
+            $urlList = $links
+            if ($strongLinks.Count -gt 0) { $urlList = $strongLinks }
+            try { $row.リンクURL = (@($urlList | ForEach-Object { [string]$_ } | Where-Object { $_ } | Select-Object -Unique -First 5) -join ' ') } catch { }
             if ($strongLinks.Count -gt 0) {
                 $hosts = @($strongLinks | ForEach-Object { try { ([Uri]$_).Host.ToLower() -replace '\.', '[.]' } catch { } } | Where-Object { $_ } | Select-Object -Unique -First 5)
                 $row.理由 = '請求書を受け取るリンクがある（リンクの近くに「請求」、または請求書サービスのリンク）（リンク先：' + ($hosts -join '、') + '）'
