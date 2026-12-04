@@ -16,7 +16,7 @@
   Windows PowerShell 5.1 と、デスクトップ版（従来の）Outlook が必要。
 #>
 [CmdletBinding()]
-param([string]$ConfigPath = '', [switch]$Check, [switch]$Compare, [switch]$Unmark, [switch]$Reset)
+param([string]$ConfigPath = '', [switch]$Check, [switch]$Compare, [switch]$Unmark, [switch]$Reset, [switch]$Open, [switch]$LinkSetup)
 
 $ErrorActionPreference = 'Stop'
 
@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-13'
+$ToolVersion = '2026-12-04-14'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1445,6 +1445,25 @@ function Get-SaveName {
 function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEncode([string]$s) }
 
 # 一覧を HTML と CSV に書き出す
+# 一覧からメールを開くためのリンク（「リンクを使えるようにする.bat」で登録した seikyumail: の形。中身は Outlook でのメールの場所を表す英数字だけ）
+function Get-MailHref {
+    param($Row)
+    $eid = [string]$Row.EntryID
+    if ($eid -notmatch '^[0-9A-Fa-f]{16,2000}$') { return '' }
+    $sid = [string]$Row.StoreID
+    if ($sid -match '^[0-9A-Fa-f]{16,4000}$') { return ('seikyumail:' + $eid + '.' + $sid) }
+    return ('seikyumail:' + $eid)
+}
+# 一覧の「番号」のマス
+function Get-NoCell {
+    param($Row, $NoMap, [string]$Href)
+    $eid = [string]$Row.EntryID
+    if (-not $eid -or -not $NoMap.ContainsKey($eid)) { return '<td class="no"></td>' }
+    $n = [string]$NoMap[$eid]
+    if ($Href) { return "<td class=""no""><a href=""$Href"">$n</a></td>" }
+    return "<td class=""no"">$n</td>"
+}
+
 function Write-Report {
     param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @(), $TopRows = @(), [string]$TopTitle = '', [string[]]$TopCols = @())
     $cols = @($Cols)
@@ -1462,34 +1481,60 @@ h1{font-size:20px;margin:0 0 4px}.note{color:#5d6473;margin:0 0 12px}
 table{border-collapse:collapse;width:100%;background:#fff}
 th,td{border:1px solid #dde1e7;padding:6px 8px;text-align:left;vertical-align:top;word-break:break-all}
 th{background:#eef1f5;white-space:nowrap}
-tr.do td:first-child{background:#e3f2e5;font-weight:700}
-tr.skip td:first-child{background:#fff4d6}
-tr.manual td:first-child{background:#ffd9b3;font-weight:700}
-tr.check td:first-child{background:#fff1a8;font-weight:700}
+tr.do td.k{background:#e3f2e5;font-weight:700}
+tr.skip td.k{background:#fff4d6}
+tr.manual td.k{background:#ffd9b3;font-weight:700}
+tr.check td.k{background:#fff1a8;font-weight:700}
+a{color:#0b57d0}td.no{white-space:nowrap;text-align:right}
 tr.out td{color:#7a808c}
 h2{font-size:16px;margin:18px 0 6px}
 table.top{margin-bottom:8px;border:2px solid #d9534f}
 table.top th{background:#f8d7d5}
 tr.hot td{background:#fdeceb}
-tr.hot td:first-child{background:#f5b5b1;font-weight:700}
+tr.hot td.k{background:#f5b5b1;font-weight:700}
 .ok{color:#2e7d32;font-weight:700}.ng{color:#c62828;font-weight:700}
 </style></head><body>
 '@)
     [void]$sb.Append("<h1>$(ConvertTo-HtmlText $Title)</h1><p class=""note"">$(ConvertTo-HtmlText $Note)</p>")
+    # メールを開くための番号（メールの行に、上から順に付ける）。番号と、Outlook での場所を、一覧と同じ名前の .ids ファイルに控える
+    $noMap = @{}
+    $idLines = New-Object System.Collections.Generic.List[string]
+    $no = 0
+    foreach ($r in $Rows) {
+        $eid = [string]$r.EntryID
+        if (-not $eid -or $noMap.ContainsKey($eid)) { continue }
+        $no++
+        $noMap[$eid] = $no
+        $idLines.Add(([string]$no + "`t" + $eid + "`t" + [string]$r.StoreID))
+    }
+    $hasNo = ($noMap.Count -gt 0)
+    if ($hasNo) {
+        try { [System.IO.File]::WriteAllLines([IO.Path]::ChangeExtension($HtmlPath, '.ids'), $idLines.ToArray(), (New-Object System.Text.UTF8Encoding($false))) } catch { }
+        [void]$sb.Append('<p class="note">番号か件名をクリックすると、そのメールが Outlook で開きます（はじめに1回だけ「リンクを使えるようにする.bat」が必要です）。クリックで開けないときは、「メールを開く.bat」で番号を入力してください。</p>')
+    }
     # いちばん上に出す、別の表（照合：人はまだ処理していないが、請求書と思われるメール）
     $topList = @($TopRows)
     if ($topList.Count -gt 0 -and @($TopCols).Count -gt 0) {
         [void]$sb.Append("<h2>$(ConvertTo-HtmlText $TopTitle)</h2><table class=""top""><tr>")
+        if ($hasNo) { [void]$sb.Append('<th>番号</th>') }
         foreach ($c in $TopCols) { [void]$sb.Append("<th>$(ConvertTo-HtmlText $c)</th>") }
         [void]$sb.Append('</tr>')
         foreach ($r in $topList) {
             [void]$sb.Append('<tr class="hot">')
-            foreach ($c in $TopCols) { [void]$sb.Append("<td>$(ConvertTo-HtmlText ([string]$r.$c))</td>") }
+            $href = Get-MailHref $r
+            if ($hasNo) { [void]$sb.Append((Get-NoCell $r $noMap $href)) }
+            $first = $true
+            foreach ($c in $TopCols) {
+                $td = ConvertTo-HtmlText ([string]$r.$c)
+                if ($c -eq '件名' -and $href) { $td = "<a href=""$href"">$td</a>" }
+                if ($first) { [void]$sb.Append("<td class=""k"">$td</td>"); $first = $false } else { [void]$sb.Append("<td>$td</td>") }
+            }
             [void]$sb.Append('</tr>')
         }
         [void]$sb.Append('</table><h2>すべての一覧</h2>')
     }
     [void]$sb.Append('<table><tr>')
+    if ($hasNo) { [void]$sb.Append('<th>番号</th>') }
     foreach ($c in $cols) { [void]$sb.Append("<th>$(ConvertTo-HtmlText $c)</th>") }
     [void]$sb.Append('</tr>')
     foreach ($r in $Rows) {
@@ -1497,13 +1542,17 @@ tr.hot td:first-child{background:#f5b5b1;font-weight:700}
         if ($r.照合 -eq '一致') { $cls = 'do' } elseif ($r.照合 -like 'ツールだけ*' -and ([string]$r.優先度) -like '高*') { $cls = 'hot' } elseif ($r.照合 -like 'ツールだけ*') { $cls = 'check' } elseif ($r.照合 -like 'スキップ*') { $cls = 'skip' } elseif ($r.照合) { $cls = 'manual' }
         elseif ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -like '要確認*') { $cls = 'check' } elseif ($r.判定 -eq '手作業で確認' -or $r.判定 -eq 'エラー') { $cls = 'manual' } elseif ($r.判定 -eq 'メールを取り除く') { $cls = 'check' } elseif ($r.判定 -eq 'ファイルを取り出す') { $cls = 'skip' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' }
         [void]$sb.Append("<tr class=""$cls"">")
+        $href = Get-MailHref $r
+        if ($hasNo) { [void]$sb.Append((Get-NoCell $r $noMap $href)) }
+        $first = $true
         foreach ($c in $cols) {
             $v = [string]$r.$c
             $td = ConvertTo-HtmlText $v
             if ($c -eq '結果' -and $v) {
                 if ($v -like '完了*') { $td = "<span class=""ok"">$td</span>" } elseif ($v -like 'エラー*') { $td = "<span class=""ng"">$td</span>" }
             }
-            [void]$sb.Append("<td>$td</td>")
+            if ($c -eq '件名' -and $href -and $v) { $td = "<a href=""$href"">$td</a>" }
+            if ($first) { [void]$sb.Append("<td class=""k"">$td</td>"); $first = $false } else { [void]$sb.Append("<td>$td</td>") }
         }
         [void]$sb.Append('</tr>')
     }
@@ -2447,6 +2496,48 @@ function Resolve-ResentMails {
 }
 
 # ---------------------------------------------------------------------------
+# リンクを使えるようにする（-LinkSetup）：一覧の番号・件名をクリックして、メールを Outlook で開けるようにする登録
+#   このパソコンの、今のユーザーだけの登録（HKEY_CURRENT_USER）。管理者の権限はいらない。取り消しもできる
+# ---------------------------------------------------------------------------
+if ($LinkSetup) {
+    $linkReg = 'HKCU:\Software\Classes\seikyumail'
+    $linkDir = Join-Path $env:LOCALAPPDATA 'SeikyuMailLink'
+    $linkHandler = Join-Path $linkDir 'Open-Mail.ps1'
+    $linkSource = Join-Path $ScriptDir 'Open-Mail.ps1'
+    Write-Host "請求メール処理（添付判定版） 版: $ToolVersion"
+    Write-Host ''
+    Write-Host '一覧（ブラウザで開く表）の番号・件名をクリックして、そのメールを Outlook で開けるようにします。'
+    Write-Host '行うことは、次の2つだけです（このパソコンの、あなたのユーザーだけ。管理者の権限はいりません）。'
+    Write-Host ('  1. メールを開くための小さなプログラムを置く : ' + $linkHandler)
+    Write-Host '  2. 「seikyumail:」で始まるリンクを、そのプログラムで開くように登録する'
+    Write-Host '     （登録先：HKEY_CURRENT_USER\Software\Classes\seikyumail）'
+    Write-Host 'メールやファイルには、さわりません。'
+    Write-Host ''
+    if (Test-Path -LiteralPath $linkReg) { Write-Host '今の状態 : 登録済み' } else { Write-Host '今の状態 : まだ登録していません' }
+    $linkAns = Read-Host '登録するときは yes、登録を取り消すときは remove と入力して Enter（それ以外は何もせず終了）'
+    if ($linkAns -eq 'yes') {
+        if (-not (Test-Path -LiteralPath $linkSource)) { throw "system フォルダに Open-Mail.ps1 が見つかりません: $linkSource" }
+        if (-not (Test-Path -LiteralPath $linkDir)) { New-Item -ItemType Directory -Path $linkDir -Force | Out-Null }
+        Copy-Item -LiteralPath $linkSource -Destination $linkHandler -Force
+        $linkCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $linkHandler + '" "%1"'
+        New-Item -Path ($linkReg + '\shell\open\command') -Force | Out-Null
+        Set-Item -LiteralPath $linkReg -Value 'URL:Open invoice mail in Outlook'
+        New-ItemProperty -LiteralPath $linkReg -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
+        Set-Item -LiteralPath ($linkReg + '\shell\open\command') -Value $linkCmd
+        Write-Host '登録しました。' -ForegroundColor Green
+        Write-Host '一覧の番号か件名をクリックすると、ブラウザが「開きますか」と聞いてくるので、「開く」を押してください。'
+        Write-Host '（Outlook は開いたままにしておいてください）'
+    }
+    elseif ($linkAns -eq 'remove') {
+        if (Test-Path -LiteralPath $linkReg) { Remove-Item -LiteralPath $linkReg -Recurse -Force }
+        if (Test-Path -LiteralPath $linkDir) { Remove-Item -LiteralPath $linkDir -Recurse -Force }
+        Write-Host '登録を取り消しました。' -ForegroundColor Green
+    }
+    else { Write-Host '何も変更せずに終了しました。' }
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
 # 1. Outlook に接続
 # ---------------------------------------------------------------------------
 if (-not (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue)) {
@@ -2476,6 +2567,38 @@ $fatal = ''
 $logDir = Resolve-LocalPath ([string]$Config.Log.Folder)
 if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss')
+
+if ($Open) {
+    # =======================================================================
+    # メールを開く：いちばん新しい一覧の「番号」を入力すると、そのメールを Outlook で開く（開くだけで、何も変更しない）
+    # =======================================================================
+    $idsFile = @(Get-ChildItem -LiteralPath $logDir -Filter '*.ids' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending) | Select-Object -First 1
+    if (-not $idsFile) {
+        Write-Host '一覧がまだありません。先に「請求メール処理.bat」か「照合.bat」を実行してください。' -ForegroundColor Yellow
+    } else {
+        $ids = @{}
+        foreach ($ln in [System.IO.File]::ReadAllLines($idsFile.FullName)) {
+            $pp = @(([string]$ln).Split("`t"))
+            if ($pp.Count -ge 2 -and $pp[0]) { $ids[[string]$pp[0]] = $pp }
+        }
+        Write-Host ''
+        Write-Host ('一覧 : ' + [IO.Path]::ChangeExtension($idsFile.Name, '.html') + "（いちばん新しい一覧。メール $($ids.Count) 通）")
+        while ($true) {
+            $openAns = [string](Read-Host '開きたいメールの番号を入力して Enter（何も入れずに Enter で終了）')
+            $openAns = $openAns.Normalize([Text.NormalizationForm]::FormKC).Trim()
+            if (-not $openAns) { break }
+            if (-not $ids.ContainsKey($openAns)) { Write-Host '  その番号は、一覧にありません。' -ForegroundColor Yellow; continue }
+            $pp = $ids[$openAns]
+            try {
+                if ($pp.Count -ge 3 -and $pp[2]) { $openItem = $ns.GetItemFromID($pp[1], $pp[2]) } else { $openItem = $ns.GetItemFromID($pp[1]) }
+                $openItem.Display()
+                Write-Host ('  開きました : ' + [string]$openItem.Subject)
+            } catch { Write-Host ('  開けませんでした（メールが移動・削除された可能性があります）: ' + $_.Exception.Message) -ForegroundColor Yellow }
+        }
+    }
+    Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    exit 0
+}
 
 if ($Reset) {
     # =======================================================================

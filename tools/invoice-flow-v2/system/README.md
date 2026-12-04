@@ -28,6 +28,14 @@
 
 しるしの分類項目（`Outlook.MarkCategory`）は、コピー先のメールにだけ付けます。`Outlook.MarkOriginal` を true にすると元のメールにも付けますが、共有のメールボックスではほかの人にも見えます（初期値 false）。処理済みかどうかは、コピー先に同じメール（Message-ID）があるかで見分けます。
 
+## 一覧からメールを開く（番号とリンク）
+`Write-Report` は、メールの行（`EntryID` がある行）に上から順に番号を付け、一覧と同じ名前の `.ids` ファイル（番号・EntryID・StoreID のタブ区切り）を `結果` フォルダに書く。一覧の「番号」と「件名」は `seikyumail:<EntryID>.<StoreID>` のリンクにする（どちらも 16 進の文字だけ）。
+
+- `メールを開く.bat`／`-Open`：いちばん新しい `.ids` を読み、入力された番号のメールを `GetItemFromID(...).Display()` で開く。登録はいらない。
+- `リンクを使えるようにする.bat`／`-LinkSetup`：`system\Open-Mail.ps1` を `%LOCALAPPDATA%\SeikyuMailLink` にコピーし、`HKCU\Software\Classes\seikyumail`（URL Protocol）に `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<コピー先>\Open-Mail.ps1" "%1"` を登録する。yes で登録、remove で取り消し（キーとコピーを消す）。Outlook には接続しない。
+- `Open-Mail.ps1` は、受け取った文字が `seikyumail:` ＋ 16 進（＋「.」＋ 16 進）の形のときだけ動き、そのメールを開くだけ。`-File` で呼ぶので、リンクの文字がコマンドとして解釈されることはない。失敗したときはメッセージを出す。
+- ツールのフォルダを作り直しても、登録はそのまま使える（コピー先を呼ぶため）。`Open-Mail.ps1` を直したときは、もう一度 yes で登録し直す。
+
 ## 再送・訂正版への差し替え（`Resolve-ResentMails`）
 ふつうの実行のときだけ、メールを調べ終わったあとに行う（`Flow.ReplaceResent`、初期値 true）。同じ差出人（アドレス。なければ表示名）の2通（古い A、新しい B。受信の差が `Flow.ResendWithinDays`＝初期値 31 日以内）で、B に「再送」などの言葉（`Flow.ResendKeywords`。初期値：再送・再発行・再提出・訂正・修正・差替・差し替え・差しかえ・改訂。ほかに先頭の「再）」「【再】」）があり、添付が「同じ請求書の別の版」のとき、古いほうを使わない。
 
