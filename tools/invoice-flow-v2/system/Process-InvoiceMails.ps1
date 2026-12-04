@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-11'
+$ToolVersion = '2026-12-04-12'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1495,7 +1495,7 @@ tr.out td{color:#7a808c}
 function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
-        フォルダ = ''; 照合 = ''; 分類項目 = ''; フラグ = ''
+        フォルダ = ''; 照合 = ''; 採点 = ''; 分類項目 = ''; フラグ = ''
         EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''; ResendMark = $false; ResendSubject = $false; Replaces = @()
     }
 }
@@ -3125,12 +3125,33 @@ else {
         $nSkip  = @($csorted | Where-Object { $_.照合 -like 'スキップ*' }).Count
         $nOnly  = @($csorted | Where-Object { $_.照合 -like 'ツールだけ*' }).Count
         $nDiff  = @($csorted | Where-Object { $_.照合 -like '*控えと違う*' }).Count
+        # --- 採点：人が処理したメールのうち、「添付で処理する」＋「リンクの候補」で拾えた数。全部拾えていれば満点 ---
+        $scoreRest = @()
+        foreach ($sr in $csorted) {
+            $sk = [string]$sr.照合
+            if ($sk -like '一致*') {
+                if ($sr.判定 -eq '処理する') { $sr.採点 = '○（添付）' }
+                elseif ($sr.判定 -eq '要確認（リンク）') { $sr.採点 = '○（リンク）' }
+                else { $sr.採点 = '×（' + [string]$sr.判定 + '）'; $scoreRest += $sr }
+            }
+            elseif ($sk -like '取りこぼし*') { $sr.採点 = '×（取りこぼし）'; $scoreRest += $sr }
+            elseif ($sk -like 'スキップ*') { $sr.採点 = '×（スキップ）'; $scoreRest += $sr }
+            elseif ($sk -like '元のメール*') { $sr.採点 = '－（元のメールが見つからず、採点できない）' }
+        }
+        $sPdf  = @($csorted | Where-Object { $_.採点 -eq '○（添付）' }).Count
+        $sLink = @($csorted | Where-Object { $_.採点 -eq '○（リンク）' }).Count
+        $sGot  = $sPdf + $sLink
+        $sBase = $sGot + $scoreRest.Count
+        $sPoint = 0
+        if ($sBase -gt 0) { $sPoint = [int][Math]::Floor(100.0 * $sGot / $sBase) }
+        if ($sBase -gt 0 -and $sGot -eq $sBase) { $scoreText = "満点（$sBase 件中 $sGot 件）" } else { $scoreText = "$sPoint 点（$sBase 件中 $sGot 件。満点まで あと $($scoreRest.Count) 件）" }
         $htmlPath = Join-Path $logDir ("照合_$stamp.html")
         $csvPath  = Join-Path $logDir ("照合_$stamp.csv")
         $note = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメールで、人が処理したもの $($human.Count) 件と、ツールが拾うものを、メールの識別番号で1通ずつ突き合わせました（何も変更していません）。" +
-                "一致 $nMatch 件／取りこぼし $nMiss 件／元のメールが見つからない $nGone 件／スキップ $nSkip 件／ツールだけ $nOnly 件。"
+                "一致 $nMatch 件／取りこぼし $nMiss 件／元のメールが見つからない $nGone 件／スキップ $nSkip 件／ツールだけ $nOnly 件。" +
+                "採点：$scoreText（添付で処理する $sPdf 件＋リンクの候補 $sLink 件。「採点」の列が × のメールが、足りない分です）。"
         if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル')
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル')
 
         Write-Host ''
         Write-Host '================ 照合 ================'
@@ -3142,6 +3163,34 @@ else {
         if ($nSkip -gt 0) { Write-Host "  スキップ（設定で飛ばす）   : $nSkip 件" }
         Write-Host "ツールだけが拾ったメール     : $nOnly 件（人はまだ処理していない、または請求書ではない）" -ForegroundColor $(if ($nOnly) { 'Yellow' } else { 'Gray' })
         if ($nDiff -gt 0) { Write-Host "※ 識別番号は同じだが、件名か受信日時が控えと違うもの: $nDiff 件" -ForegroundColor Yellow }
+        # 採点（人が処理したメールを、「添付で処理する」＋「リンクの候補」でどこまで拾えたか）
+        Write-Host ''
+        Write-Host '---- 採点（人が処理したメールを、ツールがどこまで拾えたか） ----'
+        Write-Host "  ① 添付（PDF・画像）を読み取って「処理する」 : $sPdf 件"
+        Write-Host "  ② リンクで受け取る請求書の候補               : $sLink 件"
+        if ($sBase -gt 0 -and $sGot -eq $sBase) {
+            Write-Host "  ①＋② : $sGot 件 ／ 人が処理したメール $sBase 件  →  満点（100 点）" -ForegroundColor Green
+        } else {
+            Write-Host "  ①＋② : $sGot 件 ／ 人が処理したメール $sBase 件  →  $sPoint 点（100 点満点）。満点まで あと $($scoreRest.Count) 件" -ForegroundColor Yellow
+            Write-Host '  足りない分（一覧の「採点」の列が × のメール）:'
+            foreach ($g in ($scoreRest | Group-Object 採点 | Sort-Object Count -Descending)) { Write-Host ("    {0} : {1} 件" -f $g.Name, $g.Count) }
+            $shown = 0
+            foreach ($sr in $scoreRest) {
+                if ($shown -ge 15) { Write-Host ("    ・ほか {0} 件（一覧を見てください）" -f ($scoreRest.Count - $shown)); break }
+                $sj = [string]$sr.件名
+                if ($sj.Length -gt 30) { $sj = $sj.Substring(0, 30) + '…' }
+                $sy = [string]$sr.理由
+                if ($sy.Length -gt 60) { $sy = $sy.Substring(0, 60) + '…' }
+                Write-Host ("    ・{0} {1}「{2}」" -f [string]$sr.受信日時, [string]$sr.差出人, $sj)
+                Write-Host ("        {0} : {1}" -f [string]$sr.採点, $sy)
+                $shown++
+            }
+        }
+        if ($nGone -gt 0) { Write-Host "  （元のメールが見つからない $nGone 件は、ツールでは調べられないので、採点から除いています）" }
+        if ($sPdf -gt 0) {
+            $sMonth = @($csorted | Where-Object { $_.採点 -eq '○（添付）' -and [string]$_.CopyFolderName -eq [string]$_.フォルダ }).Count
+            Write-Host "  参考：①のうち、月のフォルダも人と同じ : $sMonth 件（$sPdf 件中）"
+        }
         # 「ツールだけ」の内訳（判定ごと・受信した月ごと・分類項目ごと）
         $only = @($csorted | Where-Object { $_.照合 -like 'ツールだけ*' })
         $breakdown = ''
