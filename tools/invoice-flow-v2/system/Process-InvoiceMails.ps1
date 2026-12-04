@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-07'
+$ToolVersion = '2026-12-04-08'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1070,12 +1070,14 @@ if ($ContentLabels.Count -gt 0) {
     $ContentLabelRe = '(?:' + ((@($ContentLabels | Sort-Object -Property Length -Descending | ForEach-Object { [regex]::Escape((ConvertTo-MatchText $_)) })) -join '|') + ')'
 }
 $ContentNameChars = '[^\s:、。,()\[\]「」『』【】<>/\\|]'
-$ContentWorkWords = '新築|改修|改装|改築|増築|増改築|解体|内装|外装|外構|リフォーム|リノベーション|修繕|補修|設備|電気|塗装|防水|建築|土木|造成|舗装|給排水|空調|追加|その他|工事|作業|一式|代金|費用|御請求書|ご請求書|請求書|御請求|ご請求|請求|の件|について'
+$ContentWorkWords = '新築|改修|改装|改築|増築|増改築|解体|内装|外装|外構|リフォーム|リノベーション|修繕|補修|設備|電気|塗装|防水|建築|土木|造成|舗装|給排水|空調|追加|雑|その他|工事|作業|一式|代金|費用|御請求書|ご請求書|請求書|御請求|ご請求|請求|の件|について'
 $BigCities = '札幌|仙台|さいたま|千葉|横浜|川崎|相模原|新潟|静岡|浜松|名古屋|京都|大阪|堺|神戸|岡山|広島|北九州|福岡|熊本'
 # 頭に付く「(仮称)」「令和8年度」「10月分」「請求書」や、住所（○○県○○市、○○市○○区）は、内容の名前から除く
-$ContentLead  = '^(?:\(仮称?\)|仮称|(?:令和|平成|R)\d{1,2}年度?|20\d\d年度?|\d{1,2}月(?:分|度)?|御請求書|ご請求書|請求書|御請求|ご請求|(?:' + $Prefectures + ')(?:[^市区町村]{1,5}[市町村])?|(?:' + $BigCities + ')市[^市区]{1,4}区|[:\-_・~「『【\[])'
+$ContentLead  = '^(?:\(仮称?\)|仮称|(?:令和|平成|R)\d{1,2}年度?|20\d\d年度?|\d{1,2}月(?:分|度|末締め?|末〆|締め?|〆)?|御請求書|ご請求書|請求書|御請求|ご請求|(?:' + $Prefectures + ')(?:[^市区町村]{1,5}[市町村])?|(?:' + $BigCities + ')市[^市区]{1,4}区|[:\-_・~「『【\[])'
 $ContentTrail = '(?:' + $ContentWorkWords + '|\d{1,2}月(?:分|度)?|(?:令和|平成|R)?\d{1,4}年度?|第?\d+[回期次]|分|[:\-_・~」』】\]]|\([^()]{0,10}\))$'
 
+# 内容として使わない言葉：用紙の見出し（見出しの隣の見出しを拾ったもの）、それだけでは何のことか分からない言葉
+$ContentNotName = '(?:金額|番号|会社名|社名|期限|期日|場所|住所|電話|振込先|口座|合計|小計|消費税|税込|税抜|備考|摘要|数量|単価|品名|内訳|明細|担当者?|発行日|請求日|日付|支払|納期|工期|氏名|名称|TEL|FAX)$|^(?:工場|倉庫|事務所|店舗|住宅|本社|支店|現場|建物|先行|差額|追加|訂正|再送|出来高|常用|契約分?|契約外|雑|その他|一式|工事|作業)+$'
 # 内容として使えるか（数字や日付だけ、会社名、宛名、「請求書」だけ、は使わない）
 function Test-ContentOk {
     param([string]$Value)
@@ -1086,6 +1088,9 @@ function Test-ContentOk {
     if ($Value -match '(?:御中|殿)$') { return $false }
     foreach ($o in $OwnCores) { if ($o -and $Value.IndexOf([string]$o, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $false } }   # 自社の名前は、内容ではない
     if ($Value -match '^(?:御|ご)?請求') { return $false }
+    if ($Value -match '^[\d\W円OoＯ〇lI]+$') { return $false }   # 金額の読み違い（「330′OOO円」など）
+    if ($Value -match $ContentNotName) { return $false }           # 用紙の見出し（「金額」「登録番号」など）や、それだけでは分からない言葉
+    if ($Value -match '^[ンーっゃゅょッャュョァィゥェォ]') { return $false }
     return $true
 }
 
@@ -1108,10 +1113,14 @@ function Get-ShortContent {
         $kk = ConvertTo-MatchText ([string]$k)
         if ($kk -and $s.IndexOf($kk, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return [string]$k }
     }
-    $m = [regex]::Match($s, '^.{1,15}?様邸')
-    if ($m.Success) { return $m.Value }
-    $m = [regex]::Match($s, '^.{1,15}?民泊')
-    if ($m.Success) { return $m.Value }
+    # 「〇〇様邸」「〇〇民泊」：頭に付いた番号・記号・「の」などは除く（「18山田様邸」→「山田様邸」、「の海辺民泊」→「海辺民泊」）
+    foreach ($p in @('様邸', '民泊')) {
+        $m = [regex]::Match($s, '^.{1,15}?' + $p)
+        if (-not $m.Success) { continue }
+        $v = (([string]$m.Value) -replace '^[\d\W_]+', '') -replace '^の(?=[\p{IsCJKUnifiedIdeographs}\p{IsKatakana}])', ''
+        if ($v.Length -le $p.Length) { return '' }
+        return $v
+    }
     $m = [regex]::Match($s, '^(.{1,15}?邸)(?:' + $ContentWorkWords + '|$)')
     if ($m.Success) { return $m.Groups[1].Value }
     # 「〇〇ビル改修工事に伴う電気設備工事」→「〇〇ビル改修工事」まで
@@ -1131,7 +1140,7 @@ function Get-ShortContent {
 function Find-ContentPattern {
     param([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return '' }
-    $t = $Text.Normalize([Text.NormalizationForm]::FormKC)
+    $t = ($Text.Normalize([Text.NormalizationForm]::FormKC)) -replace '_', ' '   # ファイル名の「_」は区切り
     $flat = $t -replace '\s+', ''
     foreach ($k in $KnownContents) {
         $kk = ConvertTo-MatchText ([string]$k)
@@ -1175,6 +1184,112 @@ function Find-ContentName {
         }
     }
     return (Find-ContentPattern $Text)
+}
+
+# --- 内容の名前を選ぶ（文字認識の読み違いを、ファイル名に入れないための確かめ） ---
+# めったに使わない漢字（JIS 第1水準にない漢字）が入っているか。文字認識の読み違いは、こうした漢字になりやすい
+$script:SjisEnc = $null
+function Test-RareChar {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return $false }
+    if ($null -eq $script:SjisEnc) { try { $script:SjisEnc = [Text.Encoding]::GetEncoding(932) } catch { $script:SjisEnc = $false } }
+    if (-not $script:SjisEnc) { return $false }
+    foreach ($ch in $Value.ToCharArray()) {
+        $code = [int]$ch
+        if ($code -lt 0x3400) { continue }
+        if ($code -gt 0x9FFF -and ($code -lt 0xF900 -or $code -gt 0xFAFF)) { continue }
+        $b = $script:SjisEnc.GetBytes([string]$ch)
+        if ($b.Length -ne 2) { return $true }
+        $v = ([int]$b[0]) * 256 + [int]$b[1]
+        if ($v -lt 0x889F -or $v -gt 0x9872) { return $true }
+    }
+    return $false
+}
+
+# 文字認識で読み取った内容を、そのまま使ってよいか
+#   メール（件名・本文・ファイル名）にも同じ言葉がある → 使う
+#   「〇〇様邸」「〇〇民泊」、決めてある名前 → 使う
+#   3文字以下、または、めったに使わない漢字が入っている → 読み違いのおそれがあるので使わない
+function Test-ContentTrust {
+    param([string]$Value, [string]$MailText)
+    if ([string]::IsNullOrEmpty($Value)) { return $false }
+    $flat = ConvertTo-MatchText $MailText
+    if ($flat -and $flat.IndexOf((ConvertTo-MatchText $Value), [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    if ($Value -match '(?:様邸|民泊|邸)$') { return $true }
+    foreach ($k in $KnownContents) { if ([string]$k -eq $Value) { return $true } }
+    if ($Value.Length -le 3) { return $false }
+    if (Test-RareChar $Value) { return $false }
+    return $true
+}
+
+# ファイル名・件名から、内容の名前らしい部分を探す（人が入力した文字なので、読み違いがない）
+#   「〇〇工事」、「〇〇 請求書」の〇〇、件名の『〇〇』「〇〇」、件名の「〇〇の件」「〇〇について」
+$GenChars = '[^\s_【】「」『』<>/\\|:、。,←→]'
+$GenStart = '(?:(?<=^|[\s_\-【】「」『』<>/\\|:、。,←→])|(?<=御中|様))'
+$GenSkipWords = '請求|送付|送信|見積|注文|支払|入金|振込|確認|連絡|依頼|お願い|訂正|再送|変更|延長|契約|期間|案内|お知らせ|添付|資料|書類'
+function Find-GenericContent {
+    param([string]$Text, [bool]$IsFile)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $t = $Text.Normalize([Text.NormalizationForm]::FormKC)
+    if ($IsFile) { $t = $t -replace '\.[A-Za-z0-9]{1,5}$', '' }
+    else { $t = $t -replace '^(?:\s*(?:RE|FW|FWD)\s*:\s*)+', '' }
+    $t = $t -replace $CorpForm, ''
+    $t = $t -replace '^\s*\(?(?:訂正|再送|再|修正)\)\s*', ''   # 頭の「訂正）」「（再送）」は除く
+    $cands = New-Object System.Collections.Generic.List[string]
+    if (-not $IsFile) {
+        foreach ($m in [regex]::Matches($t, '[『「]([^』」]{2,30})[』」]')) { $cands.Add([string]$m.Groups[1].Value) }
+    }
+    $patterns = @(
+        ($GenStart + '(?<v>' + $GenChars + '{2,30}?(?:' + $ContentWorkWords + ')*工事)'),
+        ($GenStart + '(?<v>' + $GenChars + '{2,30}?)\s*(?:御|ご)?請求書')
+    )
+    if (-not $IsFile) { $patterns += ($GenStart + '(?<v>[^\s【】「」『』<>/\\|:、。,←→]{2,30}?)(?:の件|について)') }
+    foreach ($p in $patterns) {
+        $re = New-Object regex($p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $pos = 0
+        while ($pos -lt $t.Length) {
+            $m = $re.Match($t, $pos)
+            if (-not $m.Success) { break }
+            $cands.Add([string]$m.Groups['v'].Value)
+            $pos = $m.Index + 1
+        }
+    }
+    foreach ($raw in $cands) {
+        if (-not $raw) { continue }
+        if (($raw.Split('(').Count) -ne ($raw.Split(')').Count)) { continue }   # かっこが片方だけ → 途中から拾っている
+        if ($raw -notmatch '工事$' -and $raw -match $GenSkipWords) { continue }
+        $c = Get-ShortContent $raw
+        if (-not (Test-ContentOk $c)) { continue }
+        if ($c -match ('^(?:' + $ContentWorkWords + '|・)+$')) { continue }   # 「外構工事」など、工事の種類だけの言葉は使わない
+        if ($c -match $GenSkipWords) { continue }
+        return $c
+    }
+    return ''
+}
+
+# 添付1つの内容の名前を決める
+#   1) 元のファイル名にある「〇〇様邸」「〇〇民泊」、決めてある名前
+#   2) 添付から読み取った内容（メールにある名前とほぼ同じなら、メールの表記にそろえる。読み違いらしいものは使わない）
+#   3) 件名・本文にある「〇〇様邸」「〇〇民泊」、決めてある名前
+#   4) 元のファイル名 → 件名 にある、内容の名前らしい部分
+function Select-Content {
+    param([string]$OcrContent, [string]$FileName, [string]$Subject, [string]$Body, [string]$MailContent)
+    $c = ''
+    try { $c = Find-ContentPattern $FileName } catch { $c = '' }
+    if ($c) { return $c }
+    $o = [string]$OcrContent
+    if ($o) {
+        if ($MailContent -and $o -ne $MailContent) {
+            if ($o.Contains($MailContent)) { return $MailContent }
+            if ($o.Length -ge 4 -and [Math]::Abs($o.Length - $MailContent.Length) -le 1 -and (Get-NameDistance $o $MailContent) -le 1) { return $MailContent }
+        }
+        if (Test-ContentTrust $o ($FileName + ' ' + $Subject + ' ' + $Body)) { return $o }
+    }
+    if ($MailContent) { return $MailContent }
+    try { $c = Find-GenericContent $FileName $true } catch { $c = '' }
+    if ($c) { return $c }
+    try { $c = Find-GenericContent $Subject $false } catch { $c = '' }
+    return $c
 }
 
 # 会社名から「株式会社」などを除く
@@ -1894,7 +2009,9 @@ function Get-MailJudgement {
         # ファイル名に入れる内容（〇〇様邸 など）が添付から読み取れないときのために、件名・本文からも探しておく
         $mailContent = ''
         try { $mailContent = Find-ContentPattern $subject } catch { }
-        if (-not $mailContent) { try { $b2 = $body; if ($b2.Length -gt 3000) { $b2 = $b2.Substring(0, 3000) }; $mailContent = Find-ContentPattern $b2 } catch { } }
+        $bodyHead = [string]$body
+        if ($bodyHead.Length -gt 3000) { $bodyHead = $bodyHead.Substring(0, 3000) }
+        if (-not $mailContent) { try { $mailContent = Find-ContentPattern $bodyHead } catch { } }
         # 格納するのは、請求書と判断した添付（PDF・画像）だけ。ほかの添付は格納しない
         $row.Files = @($attObjs | Where-Object { $_.Level -eq 'strong' } | ForEach-Object {
             $comp = [string]$_.Company
@@ -1903,11 +2020,13 @@ function Get-MailJudgement {
             # 月：請求書と判断した添付は、その添付から読み取った月。読み取れない添付は、このメールの月（格納先と同じ）
             $fm = $invDate
             if ($_.Level -eq 'strong') { if ($_.Date) { $fm = [datetime]$_.Date } elseif ($_.MonthDate) { $fm = [datetime]$_.MonthDate } }
-            # 内容：その添付から読み取ったもの → 元のファイル名 → メールの件名・本文
-            $cont = [string]$_.Content
-            if (-not $cont) { $cont = Find-ContentPattern ([string]$_.Name) }
-            if (-not $cont) { $cont = $mailContent }
-            [pscustomobject]@{ Name = (Get-SaveName $_.Name $comp $cont $fm); Temp = $_.Temp; NoContent = (-not $cont); CompanyFrom = $cfrom }
+            # 内容：元のファイル名の「〇〇様邸」など → その添付から読み取ったもの（読み違いらしいものは使わない）→ 件名・本文 → ファイル名・件名の工事名らしい部分
+            $ocrCont = [string]$_.Content
+            $orgName = [string]$_.Name
+            $orgTemp = $_.Temp
+            $cont = ''
+            try { $cont = [string](Select-Content $ocrCont $orgName ([string]$subject) $bodyHead $mailContent) } catch { $cont = $ocrCont }
+            [pscustomobject]@{ Name = (Get-SaveName $orgName $comp $cont $fm); Temp = $orgTemp; NoContent = (-not $cont); CompanyFrom = $cfrom }
         })
         $row.格納するファイル名 = (@($row.Files | ForEach-Object { $_.Name }) -join ' / ')
         if (-not $mailCompany) { $row.格納するファイル名 += '（会社名は読み取れず）' }
