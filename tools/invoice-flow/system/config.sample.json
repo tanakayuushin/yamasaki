@@ -17,6 +17,7 @@
     ]
   },
   "Flow": {
+    "RetryWithoutStamp": true,
     "Keyword1": [
       "請求"
     ],
