@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-31'
+$ToolVersion = '2026-12-22-32'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -990,6 +990,9 @@ $RotateMaxChars = 400
 if ($Flow.RetryRotatedMaxChars) { $RotateMaxChars = [int]$Flow.RetryRotatedMaxChars }
 $script:StampReady = $null
 $script:StampWarned = $false
+$script:StampFailMails = @{}     # 画像を直して読み直せなかったメール（同じメールは1回だけ知らせる）
+$script:NowMailLabel = ''        # いま調べているメール（知らせに出すため）
+$script:NowAttName = ''          # いま読んでいる添付の名前
 # メールの文章用：「株式会社〇〇の山田です。」のように、文の途中に出てくる会社名
 $ReMailPrefix = '(?<!' + $NameChars + ')(?:' + $CorpForm + ')\s?(?!' + $NameStop + ')' + $NameChars + '{1,20}?(?=' + $NameStop + '|。|、|[】」』\)\]>]|です|でございます|と申|の[^\sの。、]{1,10}(?:です|と申|でございます))'
 
@@ -1215,9 +1218,18 @@ function Get-StampFreeText {
     } catch {
         $failed = $true
         $text = ''
-        if (-not $script:StampWarned) {
-            $script:StampWarned = $true
-            Write-Host ("※ 画像を直して読み直すこと（ハンコの色を消す・向きを変える）ができない添付がありました（そのまま続けます）: " + $_.Exception.Message) -ForegroundColor Yellow
+        $failKey = [string]$script:NowMailLabel + '|' + [string]$script:NowAttName
+        if (-not $script:StampFailMails.ContainsKey($failKey)) {
+            $script:StampFailMails[$failKey] = $true
+            if (-not $script:StampWarned) {
+                $script:StampWarned = $true
+                Write-Host '※ 画像を直して読み直すこと（ハンコの色を消す・向きを変える）ができない添付がありました。はじめに読み取った文字だけで判定して、そのまま続けます。' -ForegroundColor Yellow
+            }
+            $what = '（どのメールかは不明）'
+            if ($script:NowMailLabel) { $what = [string]$script:NowMailLabel }
+            if ($script:NowAttName) { $what += ' ／ 添付：' + [string]$script:NowAttName }
+            Write-Host ('    ・' + $what) -ForegroundColor Yellow
+            Write-Host ('        わけ：' + $_.Exception.Message) -ForegroundColor DarkYellow
         }
     } finally {
         if ($g) { try { $g.Dispose() } catch { } }
@@ -1549,6 +1561,61 @@ function Find-GenericContent {
     return ''
 }
 
+# 最後の手がかり：ほかの方法で内容が決まらないときだけ使う（人が入力した文字なので、読み違いはない）
+#   ファイル名：区切り（_ や空白）で分けた言葉のうち、番号・日付・金額・会社名・「請求書」などを除いて残った言葉
+#       例：「1234567_20261130_㈱〇〇建設_〇〇市場.pdf」→「〇〇市場」／「請求書_20261130_株式会社〇〇_AI研修_ABC-001.pdf」→「AI研修」
+#   件名      ：頭の【請求書送付】【ご請求】などのすぐあとの言葉、「〇〇のご請求」の〇〇
+#       例：「【請求書送付】サービス利用料金」→「サービス利用料金」／「〇〇御中 材料試験のご請求」→「材料試験」
+$LeftoverSkipWords = '明細|内訳|伝票|納品|領収|保証|出来高|御中|各位|添付|スキャン|scan|image|img|doc|pdf|コピー|写し|控え|原本|最新|修正|訂正|再送|差し替え|差替'
+function Find-LeftoverContent {
+    param([string]$Text, [bool]$IsFile)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $t = $Text.Normalize([Text.NormalizationForm]::FormKC)
+    $cands = New-Object System.Collections.Generic.List[string]
+    if ($IsFile) {
+        $t = $t -replace '\.[A-Za-z0-9]{1,5}$', ''
+        $t = $t -replace '[¥\\]?\d[\d,]*円', ' '
+        # かっこの中の空白は詰める（「〇〇(新規施設 △△)基新」を1つの言葉として扱う）
+        $t = [regex]::Replace($t, '\([^()]*\)', { param($m) ($m.Value -replace '\s+', '') })
+        foreach ($w in @($t -split '[\s_【】「」『』<>,、。:;/\\|]+')) { if ($w) { $cands.Add([string]$w) } }
+    } else {
+        $t = $t -replace '^(?:\s*(?:RE|FW|FWD)\s*:\s*)+', ''
+        $m = [regex]::Match($t, '^\s*【[^】]*請求[^】]*】\s*(?<v>[^【(]{2,30})')
+        if ($m.Success) { $cands.Add(([string]$m.Groups['v'].Value).Trim()) }
+        # 件名の「〇〇のご請求」「〇〇ご請求分」の〇〇
+        foreach ($w in @($t -split '[\s_【】「」『』<>,、。:;/\\|()]+')) {
+            if ($w -and $w -match '.{2,}?(?:の)?(?:御|ご)?請求(?:書|分)?(?:の件|について|です)?$') { $cands.Add([string]$w) }
+        }
+    }
+    foreach ($raw in $cands) {
+        $v = [string]$raw
+        if ($v -match ('(?:' + $CorpForm + ')')) { continue }                       # 会社の名前
+        if ($v -match '(?:御中|様|殿)$') { continue }                               # あて先
+        $own = $false
+        $vm = ConvertTo-MatchText $v
+        foreach ($oc in $OwnCores) { if ($oc -and $vm -and ($vm.Contains([string]$oc))) { $own = $true } }
+        if ($own) { continue }
+        $v = $v -replace '(?:の)?(?:御|ご)?請求(?:書|分)?(?:の件|について|です)?$', ''
+        $v = $v -replace '^(?:御|ご)?請求書?', ''
+        $v = $v.Trim(' ', '-', '・', '_')
+        if ($v.Length -lt 2) { continue }
+        if ($v -match '^[\x00-\x7F]+$') { continue }                               # 英数字・記号だけ（番号や、スキャンの名前）
+        if ($v -match '^[\d\W年月日分度末締〆RHS令和平成]+$') { continue }          # 日付・月だけ
+        if (($v.Split('(').Count) -ne ($v.Split(')').Count)) { continue }
+        if ($v -match $GenSkipWords -or $v -match $LeftoverSkipWords) { continue }
+        $isOther = $false
+        foreach ($ow in $OtherDocFileWords) { if ($ow -and $v.Contains([string]$ow)) { $isOther = $true } }
+        if ($isOther) { continue }
+        $c = Get-ShortContent $v
+        if (-not (Test-ContentOk $c)) { continue }
+        if ($c -match ('^(?:' + $ContentWorkWords + '|・)+$')) { continue }
+        if ($c -match $GenSkipWords -or $c -match $LeftoverSkipWords) { continue }
+        if ($c.Length -gt $ContentMaxLen) { $c = $c.Substring(0, $ContentMaxLen) }
+        return $c
+    }
+    return ''
+}
+
 # 添付1つの内容の名前を決める
 #   1) 元のファイル名にある「〇〇様邸」「〇〇民泊」、決めてある名前
 #   2) 添付から読み取った内容（メールにある名前とほぼ同じなら、メールの表記にそろえる。読み違いらしいものは使わない）
@@ -1571,6 +1638,11 @@ function Select-Content {
     try { $c = Find-GenericContent $FileName $true } catch { $c = '' }
     if ($c) { return $c }
     try { $c = Find-GenericContent $Subject $false } catch { $c = '' }
+    if ($c) { return $c }
+    # 5) 最後の手がかり：元のファイル名に残る言葉 → 件名の【請求書送付】のあとの言葉
+    try { $c = Find-LeftoverContent $FileName $true } catch { $c = '' }
+    if ($c) { return $c }
+    try { $c = Find-LeftoverContent $Subject $false } catch { $c = '' }
     return $c
 }
 
@@ -2777,6 +2849,12 @@ function Get-MailJudgement {
     $row.分類項目 = ($cats -join ', ')
     $row.フラグ = Get-FlagText $Mail
     $row.MessageId = Get-MessageId $Mail
+    try {
+        $lbSubj = [string]$Mail.Subject
+        if ($lbSubj.Length -gt 30) { $lbSubj = $lbSubj.Substring(0, 30) + '…' }
+        $script:NowMailLabel = ([datetime]$Mail.ReceivedTime).ToString('yyyy/MM/dd HH:mm') + ' ' + [string]$Mail.SenderName + '「' + $lbSubj + '」'
+    } catch { $script:NowMailLabel = '' }
+    $script:NowAttName = ''
     if (-not $CheckMode) {
         if ($markCategory -and $markOriginal -and ($cats -contains $markCategory)) {
             $row.判定 = '処理済み'; $row.理由 = "前に処理したメール（分類「$markCategory」あり）"; return $row
@@ -2796,6 +2874,7 @@ function Get-MailJudgement {
         try {
             if ($att.Type -ne 1) { continue }
             $name = [string]$att.FileName
+            $script:NowAttName = $name
             $ext  = [IO.Path]::GetExtension($name).ToLower()
             $kind = ''
             if ($ext -eq '.pdf') { $kind = 'PDF' }
