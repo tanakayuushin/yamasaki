@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-25'
+$ToolVersion = '2026-12-22-26'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1425,6 +1425,7 @@ function Find-ContentName {
             $m = [regex]::Match([string]$lines[$i], $re)
             if (-not $m.Success) { continue }
             $v = ([string]$m.Groups['v'].Value).Trim()
+            $v = ($v -replace '^\((?:正式名称?|正式|略称|通称)\)\s*', '')   # 見出しに付いた「(正式名)」などは、値ではない
             if (-not $v -and ($i + 1) -lt $lines.Count) { $v = [string]$lines[$i + 1] }
             if (-not $v) { continue }
             if ($v -match '御中') { continue }   # 宛名の行は、内容ではない
@@ -3364,7 +3365,7 @@ if ($Check) {
         else { $fatal = "途中で止まりました: $($_.Exception.Message)" }
     }
 
-    foreach ($dr in @($rows)) { if ($dr.判定 -eq '処理する') { try { Set-DistinctNames $dr } catch { } } }
+    foreach ($dr in $rows) { if ($dr.判定 -eq '処理する') { try { Set-DistinctNames $dr } catch { } } }
     $order  = @{ '対象外' = 0; 'エラー' = 1; '手作業で確認' = 2; '要確認（リンク）' = 3; '要確認' = 4; 'スキップ' = 5; '処理する' = 6 }
     $sorted = @($rows | Sort-Object @{ Expression = { $order[[string]$_.判定] } }, @{ Expression = { $_.受信日時 }; Descending = $true })
     $htmlPath = Join-Path $logDir ("答え合わせ_$stamp.html")
@@ -3919,7 +3920,8 @@ else {
     $resentCount = 0
     if (-not $fatal) { try { $resentCount = [int](Resolve-ResentMails $rows) } catch { $resentCount = 0 } }
     # --- 同じ名前になる添付を、元のファイル名の言葉で区別する ---
-    foreach ($dr in @($rows)) { if ($dr.判定 -eq '処理する') { try { Set-DistinctNames $dr } catch { } } }
+    #   （$rows は List[object]。@($rows) と書くと「引数の型が一致しません」で止まるので、そのまま回す）
+    foreach ($dr in $rows) { if ($dr.判定 -eq '処理する') { try { Set-DistinctNames $dr } catch { } } }
     # --- 予定の一覧 ---
     $htmlPath = Join-Path $logDir ("請求メール処理_$stamp.html")
     $csvPath  = Join-Path $logDir ("請求メール処理_$stamp.csv")
