@@ -184,6 +184,7 @@
   "Check": {
     "DoneCategories": [],
     "StorageFolder": "",
+    "StorageOldFolders": ["old"],
     "Folder": "受信トレイ\\請求書",
     "MonthsBack": 6
   },

@@ -33,7 +33,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-35'
+$ToolVersion = '2026-12-22-36'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1909,33 +1909,60 @@ function Read-HumanCopies {
 }
 
 # ---- 保存もれの確認（-StoreCheck）で使う道具。保存先のフォルダは読むだけで、何も変えない ----
-# 保存先の中で、中身（大きさと指紋）が同じファイルを探す。指紋は、大きさが同じファイルだけ計算する
+# 保存先の中で、中身（大きさと指紋）が同じファイルを全部探す。指紋は、大きさが同じファイルだけ計算する
 function Find-StoredSame {
     param([string]$Hash, [long]$Size, $BySize, $HashCache)
-    if (-not $Hash) { return $null }
+    $res = @()
+    if (-not $Hash) { return $res }
     $k = [string]$Size
-    if (-not $BySize.ContainsKey($k)) { return $null }
+    if (-not $BySize.ContainsKey($k)) { return $res }
     foreach ($sf in $BySize[$k]) {
         $fp = [string]$sf.FullName
         if (-not $HashCache.ContainsKey($fp)) { try { $HashCache[$fp] = [string](Get-FileSha256 $fp) } catch { $HashCache[$fp] = '' } }
-        if ($HashCache[$fp] -eq $Hash) { return $sf }
+        if ($HashCache[$fp] -eq $Hash) { $res += $sf }
     }
-    return $null
+    return $res
 }
-# 保存先の中で、ファイル名に会社名が入っていて、メールの受信より後に入ったファイルを探す（目安。3つまで）
+# 保存先の中で、ファイル名に会社名が入っているファイルを探す（目安。3つまで）
+#   Same  ：同じ月のフォルダにあり、メールの受信より後に入ったファイル
+#   Other ：別の月のフォルダにあるファイル（参考）
+#   差し替え前のフォルダ（old など）のファイルと、ほかのメールの添付と中身が同じファイル（Skip）は、数えない
 function Find-StoredByName {
-    param([string[]]$Names, [datetime]$After, $NameList)
-    $hits = @()
+    param([string[]]$Names, [datetime]$After, $NameList, [int]$Month = 0, $Skip = $null)
+    $same = @(); $other = @()
     $use = @($Names | Where-Object { $_ -and ([string]$_).Length -ge 2 })
-    if ($use.Count -eq 0) { return $hits }
-    foreach ($e in $NameList) {
-        if ($After -ne [datetime]::MinValue -and $e.When -lt $After.AddDays(-1)) { continue }
-        foreach ($n in $use) {
-            if ($e.Text -and $e.Text.IndexOf([string]$n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $hits += $e.File; break }
+    if ($use.Count -gt 0) {
+        foreach ($e in $NameList) {
+            if ($e.Old) { continue }
+            if ($Skip -and $Skip.ContainsKey([string]$e.File.FullName)) { continue }
+            $hit = $false
+            foreach ($n in $use) {
+                if ($e.Text -and $e.Text.IndexOf([string]$n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $hit = $true; break }
+            }
+            if (-not $hit) { continue }
+            if ($Month -gt 0 -and $e.Month -gt 0 -and $e.Month -ne $Month) { if ($other.Count -lt 3) { $other += $e.File }; continue }
+            if ($After -ne [datetime]::MinValue -and $e.When -lt $After.AddDays(-1)) { continue }
+            if ($same.Count -lt 3) { $same += $e.File }
         }
-        if ($hits.Count -ge 3) { break }
     }
-    return $hits
+    return [pscustomobject]@{ Same = $same; Other = $other }
+}
+# 保存先のファイルが、差し替え前のファイルを入れるフォルダ（old など）の中にあるか
+function Test-StoreOld {
+    param($File, [string]$Root, [string[]]$OldNames)
+    $parts = @((Get-StoreRel $File $Root) -split '[\\/]')
+    for ($i = 0; $i -lt ($parts.Count - 1); $i++) { foreach ($o in $OldNames) { if ($o -and ([string]$parts[$i]) -ieq [string]$o) { return $true } } }
+    return $false
+}
+# 保存先のファイルが入っている月のフォルダ（「11月」なら 11。わからなければ 0）
+function Get-StoreMonth {
+    param($File, [string]$Root)
+    $parts = @((Get-StoreRel $File $Root) -split '[\\/]')
+    for ($i = $parts.Count - 2; $i -ge 0; $i--) {
+        $m = [regex]::Match([string]$parts[$i], '(?<!\d)(\d{1,2})\s*月')
+        if ($m.Success) { return [int]$m.Groups[1].Value }
+    }
+    return 0
 }
 # このメールの会社名の候補（ファイル名と見比べる形にしたもの）
 function Get-RowCompanyCores {
@@ -1982,6 +2009,7 @@ function Get-ValueKind {
     if ($Col -eq '人の処理') { if ($v.StartsWith('済み')) { return 'hdone' } elseif ($v.StartsWith('分類項目だけ')) { return 'hcat' } else { return 'hyet' } }
     if ($Col -eq '保存') {
         if ($v -eq 'あり') { return 'do' }
+        if ($v -like 'あり（*') { return 'out' }
         if ($v -eq 'なし' -or $v -eq '一部なし') { return 'err' }
         if ($v -eq 'リンク・見当たらない') { return 'man' }
         if ($v -like '*似た名前あり') { return 'chk' }
@@ -2012,7 +2040,7 @@ function Get-ValueRank {
     $order = @()
     if ($Col -eq '判定') { $order = @('処理する', '要確認', '要確認（リンク）', '手作業で確認', 'エラー', 'メールを取り除く', 'ファイルを取り出す', '分類を外す', 'スキップ', '処理済み', '対象外') }
     elseif ($Col -eq '照合') { $order = @('一致', 'ツールだけ', '取りこぼし', '元のメール', 'スキップ') }
-    elseif ($Col -eq '保存') { $order = @('なし', '一部なし', 'リンク・見当たらない', '似た名前あり', 'リンク・似た名前あり', 'あり', '添付なし', '調べられない') }
+    elseif ($Col -eq '保存') { $order = @('なし', '一部なし', 'リンク・見当たらない', '似た名前あり', 'リンク・似た名前あり', 'あり（', 'あり', '添付なし', '調べられない') }
     for ($i = 0; $i -lt $order.Count; $i++) {
         if ($Col -eq '判定') { if ($v -eq $order[$i]) { return $i } }
         elseif ($v.StartsWith($order[$i])) { return $i }
@@ -2038,9 +2066,10 @@ function Get-ValueHint {
         if ($v -eq 'あり') { return '請求書の添付と中身が同じファイルが、保存先にあります' }
         if ($v -eq 'なし') { return '請求書の添付と中身が同じファイルが、保存先に見当たりません' }
         if ($v -eq '一部なし') { return '請求書の添付のうち、いくつかが保存先に見当たりません' }
-        if ($v -eq '似た名前あり') { return '中身が同じファイルはないが、会社名の入ったファイルはあります（目安）' }
-        if ($v -eq 'リンク・似た名前あり') { return 'リンクの請求書。会社名の入ったファイルがあります（目安）' }
-        if ($v -eq 'リンク・見当たらない') { return 'リンクの請求書。会社名の入ったファイルが見当たりません（目安）' }
+        if ($v -like 'あり（*') { return '中身が同じファイルが、差し替え前のファイルを入れるフォルダ（old など）にだけあります' }
+        if ($v -eq '似た名前あり') { return '中身が同じファイルはないが、同じ月のフォルダに、会社名の入ったファイルはあります（目安）' }
+        if ($v -eq 'リンク・似た名前あり') { return 'リンクの請求書。同じ月のフォルダに、会社名の入ったファイルがあります（目安）' }
+        if ($v -eq 'リンク・見当たらない') { return 'リンクの請求書。同じ月のフォルダに、会社名の入ったファイルが見当たりません（目安）' }
         if ($v -like '添付なし*') { return '保存する添付がないメールです' }
         if ($v -eq '調べられない') { return '元のメールが見つからないため、調べられません' }
         return ''
@@ -4351,6 +4380,9 @@ else {
             # ================= 保存もれの確認 =================
             Write-Host ''
             Write-Host "保存先のファイルを調べています: $scRoot"
+            # 差し替え前のファイルを入れるフォルダの名前（Check.StorageOldFolders。書いていなければ old）
+            $scOldNames = @('old')
+            try { if ($Config.Check -and ($Config.Check.PSObject.Properties.Name -contains 'StorageOldFolders')) { $scOldNames = @($Config.Check.StorageOldFolders | Where-Object { $_ } | ForEach-Object { [string]$_ }) } } catch { }
             $scFiles = New-Object System.Collections.Generic.List[object]
             try { Get-ChildItem -LiteralPath $scRoot -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $scFiles.Add($_) } } catch { }
             $scBySize = @{}; $scHashCache = @{}
@@ -4361,7 +4393,22 @@ else {
                 $scBySize[$k].Add($sf)
                 $when = $sf.LastWriteTime
                 if ($sf.CreationTime -gt $when) { $when = $sf.CreationTime }
-                $scNameList.Add([pscustomobject]@{ File = $sf; Text = (ConvertTo-MatchText ([string]$sf.BaseName)); When = $when })
+                $scNameList.Add([pscustomobject]@{ File = $sf; Text = (ConvertTo-MatchText ([string]$sf.BaseName)); When = $when; Month = (Get-StoreMonth $sf $scRoot); Old = (Test-StoreOld $sf $scRoot $scOldNames) })
+            }
+            # まず、すべてのメールの添付について、中身が同じファイルを探しておく
+            #   （ほかのメールの添付と中身が同じファイルは、「会社名の入ったファイル」の目安には使わない）
+            $scSame = @{}; $scUsed = @{}
+            foreach ($row in $out) {
+                foreach ($ai in @($row.AttInfo)) {
+                    $h = [string]$ai.Hash
+                    if (-not $h -or $scSame.ContainsKey($h)) { continue }
+                    $hitList = New-Object System.Collections.Generic.List[object]
+                    foreach ($sf in @(Find-StoredSame $h ([long]$ai.Size) $scBySize $scHashCache)) {
+                        $hitList.Add([pscustomobject]@{ File = $sf; Old = (Test-StoreOld $sf $scRoot $scOldNames) })
+                        $scUsed[[string]$sf.FullName] = $true
+                    }
+                    $scSame[$h] = $hitList
+                }
             }
             $scRows = New-Object System.Collections.Generic.List[object]
             foreach ($row in $out) {
@@ -4375,7 +4422,12 @@ else {
                 $recv = [datetime]::MinValue
                 try { $recv = [datetime]::ParseExact([string]$row.受信日時, 'yyyy/MM/dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) } catch { $recv = [datetime]::MinValue }
                 $state = ''; $detail = ''
-                $byName = $null
+                # 人の控えのフォルダの月（「11月分」なら 11）。保存先でも、同じ月のフォルダを見る
+                $rowMonth = 0
+                if ($isDone) {
+                    $fm = [regex]::Match([string]$row.フォルダ, '(?<!\d)(\d{1,2})\s*月')
+                    if ($fm.Success) { $rowMonth = [int]$fm.Groups[1].Value }
+                }
                 if ($row.NoticeOnly) { $state = '添付なし（お知らせ）' }
                 else {
                     $infos = @($row.AttInfo)
@@ -4384,52 +4436,63 @@ else {
                         $ft = @($row.Files | ForEach-Object { [string]$_.Temp })
                         $must = @($infos | Where-Object { $ft -contains [string]$_.Temp })
                     }
-                    $found = @(); $missing = @()
+                    $found = @(); $foundOld = @(); $missing = @()
                     if (-not $isLink) {
                         foreach ($ai in $must) {
-                            $sf = Find-StoredSame ([string]$ai.Hash) ([long]$ai.Size) $scBySize $scHashCache
-                            if ($sf) { $found += (Get-StoreRel $sf $scRoot) } else { $missing += [string]$ai.Name }
+                            $cur = $null; $old = $null
+                            $h = [string]$ai.Hash
+                            if ($h -and $scSame.ContainsKey($h)) {
+                                foreach ($e in $scSame[$h]) { if ($e.Old) { if (-not $old) { $old = $e.File } } elseif (-not $cur) { $cur = $e.File } }
+                            }
+                            if ($cur) { $found += (Get-StoreRel $cur $scRoot) } elseif ($old) { $foundOld += (Get-StoreRel $old $scRoot) } else { $missing += [string]$ai.Name }
                         }
                     }
-                    if ($found.Count -gt 0 -and ($missing.Count -eq 0 -or $jud -ne '処理する')) {
-                        # 「処理する」以外（要確認など）のメールは、添付のどれかが保存先にあれば「あり」とする（請求書ではない添付もあるため）
-                        $state = 'あり'; $detail = '保存先：' + ($found -join ' / ')
-                    }
-                    elseif ($found.Count -gt 0) {
-                        $state = '一部なし'; $detail = '見当たらない添付：' + ($missing -join ' / ') + '　／　保存先：' + ($found -join ' / ')
-                    }
+                    $parts = @()
+                    if ($missing.Count -gt 0 -and ($jud -eq '処理する' -or ($found.Count -eq 0 -and $foundOld.Count -eq 0))) { $parts += ('見当たらない添付：' + ($missing -join ' / ')) }
+                    if ($found.Count -gt 0) { $parts += ('保存先：' + ($found -join ' / ')) }
+                    if ($foundOld.Count -gt 0) { $parts += ('差し替え前のフォルダ：' + ($foundOld -join ' / ')) }
+                    # 「処理する」以外（要確認など）のメールは、添付のどれかが保存先にあれば「あり」とする（請求書ではない添付もあるため）
+                    $complete = ($missing.Count -eq 0 -or $jud -ne '処理する')
+                    if ($complete -and $found.Count -gt 0) { $state = 'あり' }
+                    elseif ($complete -and $foundOld.Count -gt 0) { $state = 'あり（差し替え前）' }
                     else {
-                        $byName = @(Find-StoredByName @(Get-RowCompanyCores $row) $recv $scNameList)
-                        $nameNote = ''
-                        if ($byName.Count -gt 0) { $nameNote = '（目安）会社名の入ったファイル：' + (@($byName | ForEach-Object { Get-StoreRel $_ $scRoot }) -join ' / ') }
+                        $bn = Find-StoredByName @(Get-RowCompanyCores $row) $recv $scNameList $rowMonth $scUsed
+                        $byName = @($bn.Same); $byOther = @($bn.Other)
+                        if ($byName.Count -gt 0) { $parts += ('（目安）会社名の入ったファイル：' + (@($byName | ForEach-Object { Get-StoreRel $_ $scRoot }) -join ' / ')) }
+                        elseif ($byOther.Count -gt 0) { $parts += ('（別の月のフォルダには、会社名の入ったファイルがあります：' + (@($byOther | ForEach-Object { Get-StoreRel $_ $scRoot }) -join ' / ') + '）') }
                         if ([string]$row.照合 -like '元のメール*') {
-                            if ($byName.Count -gt 0) { $state = '似た名前あり'; $detail = $nameNote } else { $state = '調べられない' }
+                            if ($byName.Count -gt 0) { $state = '似た名前あり' } else { $state = '調べられない' }
                         }
-                        elseif ($isLink -or $must.Count -eq 0) {
-                            if ($byName.Count -gt 0) { $state = 'リンク・似た名前あり'; $detail = $nameNote } else { $state = 'リンク・見当たらない' }
-                            if (-not $isLink) { if ($byName.Count -gt 0) { $state = '似た名前あり' } else { $state = 'なし'; $detail = '添付（PDF・画像）のないメールです' } }
+                        elseif ($isLink) {
+                            if ($byName.Count -gt 0) { $state = 'リンク・似た名前あり' } else { $state = 'リンク・見当たらない' }
                         }
-                        elseif ($byName.Count -gt 0) { $state = '似た名前あり'; $detail = '見当たらない添付：' + ($missing -join ' / ') + '　／　' + $nameNote }
-                        else { $state = 'なし'; $detail = '見当たらない添付：' + ($missing -join ' / ') }
+                        elseif ($byName.Count -gt 0) { $state = '似た名前あり' }
+                        elseif ($found.Count -gt 0 -or $foundOld.Count -gt 0) { $state = '一部なし' }
+                        else {
+                            $state = 'なし'
+                            if ($must.Count -eq 0) { $parts = @('添付（PDF・画像）のないメールです') + $parts }
+                        }
+                        if ($jud -eq '対象外' -and ($state -eq 'なし' -or $state -eq '一部なし')) { $parts += '（ツールの判定は「対象外」です。請求書ではないメールかもしれません）' }
                     }
+                    $detail = ($parts -join '　／　')
                 }
                 $row.保存 = $state
                 $row.保存先のファイル = $detail
                 $scRows.Add($row)
             }
-            $scOrder = @{ 'なし' = 0; '一部なし' = 1; 'リンク・見当たらない' = 2; '似た名前あり' = 3; 'リンク・似た名前あり' = 4; 'あり' = 5; '添付なし（お知らせ）' = 6; '調べられない' = 7 }
+            $scOrder = @{ 'なし' = 0; '一部なし' = 1; 'リンク・見当たらない' = 2; '似た名前あり' = 3; 'リンク・似た名前あり' = 4; 'あり' = 5; 'あり（差し替え前）' = 6; '添付なし（お知らせ）' = 7; '調べられない' = 8 }
             $scSorted = @($scRows | Sort-Object @{ Expression = { if (([string]$_.人の処理).StartsWith('済み')) { 0 } else { 1 } } }, @{ Expression = { $scOrder[[string]$_.保存] } }, @{ Expression = { $_.受信日時 }; Descending = $true })
             $scDone = @($scSorted | Where-Object { ([string]$_.人の処理).StartsWith('済み') })
             $scYet  = @($scSorted | Where-Object { -not ([string]$_.人の処理).StartsWith('済み') })
             $scMiss = @($scDone | Where-Object { [string]$_.保存 -eq 'なし' -or [string]$_.保存 -eq '一部なし' })
             $scLinkMiss = @($scDone | Where-Object { [string]$_.保存 -eq 'リンク・見当たらない' })
-            $scYetMiss = @($scYet | Where-Object { [string]$_.保存 -ne 'あり' -and [string]$_.保存 -notlike '添付なし*' })
+            $scYetMiss = @($scYet | Where-Object { [string]$_.保存 -notlike 'あり*' -and [string]$_.保存 -notlike '添付なし*' })
             $scCols = @('保存', '受信日時', '差出人', '件名', 'フォルダ', '添付ファイル', '保存先のファイル')
             $scBoxes = @()
             if ($scLinkMiss.Count -gt 0) {
                 $scBoxes += [pscustomobject]@{
                     Title = "人はコピー済みの、リンクの請求書で、保存先にそれらしいファイルが見当たらないメール：$($scLinkMiss.Count) 件（目安）"
-                    Lead  = 'リンクから受け取る請求書は、中身で比べられません。ファイル名に会社名が入っていて、メールの受信より後に入ったファイルがあるかどうかで見ています。ファイル名に会社名がないときや、名前の書き方が違うときは、保存してあっても、ここに出ます。'
+                    Lead  = 'リンクから受け取る請求書は、中身で比べられません。人の控えと同じ月のフォルダに、ファイル名に会社名が入っていて、メールの受信より後に入ったファイルがあるかどうかで見ています。ファイル名に会社名がないときや、名前の書き方が違うときは、保存してあっても、ここに出ます。'
                     Kind  = 'amber'; Rows = $scLinkMiss; Cols = $scCols; Fold = $false
                 }
             }
@@ -4445,7 +4508,8 @@ else {
             $scNote = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメールについて、請求書の添付が、保存先のフォルダ（$scRoot。ファイル $($scFiles.Count) 個）に入っているかを調べました（読むだけで、何も変更していません）。" +
                 "調べたメール $($scSorted.Count) 件（人がコピー済み $($scDone.Count) 件／人はまだ $($scYet.Count) 件）。" +
                 "「保存」の列：「あり」は、添付と中身がまったく同じファイルが保存先にあるメールです。「なし」「一部なし」は、見当たらないメールです（保存するときに、印刷し直したり、ほかの PDF とまとめたりしたファイルは、中身が変わるので「なし」と出ます）。" +
-                "「似た名前あり」「リンク・似た名前あり」は、中身では確かめられないが、会社名の入ったファイルが、メールの受信より後に入っているメールです（目安）。" +
+                "「似た名前あり」「リンク・似た名前あり」は、中身では確かめられないが、人の控えと同じ月のフォルダに、会社名の入ったファイルが、メールの受信より後に入っているメールです（目安。ほかのメールの添付と中身が同じファイルと、差し替え前のフォルダのファイルは、数えません）。" +
+                "「あり（差し替え前）」は、中身が同じファイルが、差し替え前のファイルを入れるフォルダ（$($scOldNames -join '、')）にだけあるメールです。" +
                 "人はコピー済みなのに保存先に見当たらないメールは $($scMiss.Count) 件（いちばん上の赤い表）、リンクの請求書で見当たらないものは $($scLinkMiss.Count) 件（黄色の表）。"
             if ($fatal) { $scNote = "$fatal ここまでの分です。" + $scNote }
             Write-Report $scSorted $htmlPath $csvPath '保存もれの確認：請求書の添付が、保存先に入っているか' $scNote @('人の処理', '保存', '判定', '受信日時', '差出人', '件名', 'フォルダ', '添付ファイル', '保存先のファイル', '理由', 'フラグ', '分類項目') $scMiss "人はコピー済みなのに、保存先にファイルが見当たらないメール：$($scMiss.Count) 件（保存もれの候補）" $scCols $scBoxes
@@ -4459,7 +4523,7 @@ else {
                 Write-Host ("---- " + [string]$grp[0] + " : $($gRows.Count) 件 ----")
                 foreach ($g in ($gRows | Group-Object 保存 | Sort-Object @{ Expression = { $scOrder[[string]$_.Name] } })) {
                     $gc = 'Gray'
-                    if ($g.Name -eq 'あり') { $gc = 'Green' } elseif ($g.Name -eq 'なし' -or $g.Name -eq '一部なし') { $gc = 'Red' } elseif ($g.Name -like '*似た名前あり' -or $g.Name -eq 'リンク・見当たらない') { $gc = 'Yellow' }
+                    if ($g.Name -like 'あり*') { $gc = 'Green' } elseif ($g.Name -eq 'なし' -or $g.Name -eq '一部なし') { $gc = 'Red' } elseif ($g.Name -like '*似た名前あり' -or $g.Name -eq 'リンク・見当たらない') { $gc = 'Yellow' }
                     Write-Host ("  {0} : {1} 件" -f $g.Name, $g.Count) -ForegroundColor $gc
                 }
             }
