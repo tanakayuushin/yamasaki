@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-29'
+$ToolVersion = '2026-12-22-30'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1869,7 +1869,7 @@ function Get-BadgeHtml {
 }
 
 function Write-Report {
-    param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @(), $TopRows = @(), [string]$TopTitle = '', [string[]]$TopCols = @())
+    param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @(), $TopRows = @(), [string]$TopTitle = '', [string[]]$TopCols = @(), $TopBoxes = @())
     $cols = @($Cols)
     if ($cols.Count -eq 0) { $cols = @('人の処理', '判定', '理由', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果') }
     # メールを開くための番号（メールの行に、上から順に付ける）
@@ -2047,6 +2047,13 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
 .topbox h2{margin:0 0 8px;color:#b3261e}
 .topbox table{border-color:#f0c9c6}
 .topbox th{position:static;background:#fbe3e1}
+.topbox p.lead{margin:0 0 8px;color:#333b4a}
+.topbox details summary{cursor:pointer;color:#0b57d0;margin:0 0 8px}
+.topbox.amber{background:#fff9e8;border-color:#ecd28a;border-left-color:#d9a400}
+.topbox.amber h2{color:#735300}.topbox.amber table{border-color:#ecdca6}.topbox.amber th{background:#fbefc7}
+.topbox.amber .b.out{background:#fddcda;color:#b3261e;font-weight:700}
+.topbox.blue{background:#f2f6ff;border-color:#bcd0f5;border-left-color:#2f6fde}
+.topbox.blue h2{color:#1a4fb0}.topbox.blue table{border-color:#c9d9f6}.topbox.blue th{background:#e0ebff}
 @media print{body{background:#fff;padding:0}.bar,.cards,details.help{display:none}th{position:static}}
 </style></head><body>
 '@)
@@ -2070,18 +2077,32 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
     }
     [void]$sb.Append('</ul></details>')
 
-    # いちばん上に出す、別の表（照合：人はまだ処理していないが、請求書と思われるメール）
+    # いちばん上に出す、別の表（照合：「人はまだ・ツールは請求書と判断」「人は済み・ツールは自動で処理しない」など）
+    #   1つめは $TopRows／$TopTitle／$TopCols。2つめからは $TopBoxes（Title・Lead・Kind・Rows・Cols・Fold を持つもの）
+    $boxes = @()
     $topList = @($TopRows | ForEach-Object { $_ })
-    if ($topList.Count -gt 0 -and @($TopCols).Count -gt 0) {
-        [void]$sb.Append("<div class=""topbox""><h2>$(ConvertTo-HtmlText $TopTitle)</h2><table><thead><tr>")
+    if ($topList.Count -gt 0 -and @($TopCols).Count -gt 0) { $boxes += [pscustomobject]@{ Title = $TopTitle; Lead = ''; Kind = ''; Rows = $topList; Cols = @($TopCols); Fold = $false } }
+    foreach ($tb in @($TopBoxes | ForEach-Object { $_ })) {
+        if (-not $tb) { continue }
+        $tbRows = @($tb.Rows | ForEach-Object { $_ })
+        if ($tbRows.Count -eq 0 -or @($tb.Cols).Count -eq 0) { continue }
+        $boxes += [pscustomobject]@{ Title = [string]$tb.Title; Lead = [string]$tb.Lead; Kind = [string]$tb.Kind; Rows = $tbRows; Cols = @($tb.Cols); Fold = [bool]$tb.Fold }
+    }
+    foreach ($bx in $boxes) {
+        $bcls = 'topbox'
+        if ($bx.Kind) { $bcls += ' ' + [string]$bx.Kind }
+        [void]$sb.Append("<div class=""$bcls""><h2>$(ConvertTo-HtmlText $bx.Title)</h2>")
+        if ($bx.Lead) { [void]$sb.Append("<p class=""lead"">$(ConvertTo-HtmlText $bx.Lead)</p>") }
+        if ($bx.Fold) { [void]$sb.Append("<details><summary>一覧を開く（$($bx.Rows.Count) 件）</summary>") }
+        [void]$sb.Append('<table><thead><tr>')
         if ($hasNo) { [void]$sb.Append('<th>番号</th>') }
-        foreach ($c in $TopCols) { [void]$sb.Append("<th>$(ConvertTo-HtmlText $c)</th>") }
+        foreach ($c in $bx.Cols) { [void]$sb.Append("<th>$(ConvertTo-HtmlText $c)</th>") }
         [void]$sb.Append('</tr></thead><tbody>')
-        foreach ($r in $topList) {
+        foreach ($r in $bx.Rows) {
             [void]$sb.Append('<tr>')
             $href = Get-MailHref $r
             if ($hasNo) { [void]$sb.Append((Get-NoCell $r $noMap $href)) }
-            foreach ($c in $TopCols) {
+            foreach ($c in $bx.Cols) {
                 $v = [string]$r.$c
                 $td = ConvertTo-HtmlText $v
                 if ($c -eq '件名' -and $href -and $v) { $td = "<a href=""$href"">$td</a>" }
@@ -2092,8 +2113,11 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
             }
             [void]$sb.Append('</tr>')
         }
-        [void]$sb.Append('</tbody></table></div><h2>すべての一覧</h2>')
+        [void]$sb.Append('</tbody></table>')
+        if ($bx.Fold) { [void]$sb.Append('</details>') }
+        [void]$sb.Append('</div>')
     }
+    if ($boxes.Count -gt 0) { [void]$sb.Append('<h2>すべての一覧</h2>') }
 
     # 絞り込み（判定・照合などの値ごとに、その行だけを表示する。スクリプトなしでも動くように、CSS で切り替える）
     #   いちばん大事な列（照合、なければ判定）は、数の大きなボタン。ほかの列は「ほかの条件」にたたむ
@@ -2202,6 +2226,7 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
         if ($r.照合) {
             $kind = Get-ValueKind '照合' ([string]$r.照合)
             if ($r.照合 -like 'ツールだけ*' -and ([string]$r.優先度) -like '高*') { $kind = 'hot' }
+            elseif ($r.照合 -like '一致*' -and $r.判定 -and [string]$r.判定 -ne '処理する') { $kind = Get-ValueKind '判定' ([string]$r.判定) }
         } elseif ($r.判定) { $kind = Get-ValueKind '判定' ([string]$r.判定) }
         if (-not $kind) { $kind = 'out' }
         $cls = 'r k-' + $kind
@@ -4127,15 +4152,40 @@ else {
         if ($sBase -gt 0 -and $sGot -eq $sBase) { $scoreText = "満点（$sBase 件中 $sGot 件）" } else { $scoreText = "$sPoint 点（$sBase 件中 $sGot 件。満点まで あと $($scoreRest.Count) 件）" }
         # --- 人はまだ処理していないが、請求書と思われるメール（「ツールだけ」で、優先度が高） ---
         $hotRows = @($csorted | Where-Object { $_.照合 -like 'ツールだけ*' -and ([string]$_.優先度) -like '高*' } | Sort-Object @{ Expression = { $_.受信日時 }; Descending = $true })
+        # --- 逆に、人は処理したが、ツールは自動では処理しないメール（はじいた・要確認・手作業・リンク） ---
+        $gapOrder = @{ '対象外' = 0; 'スキップ' = 1; 'エラー' = 2; '要確認' = 3; '手作業で確認' = 4 }
+        $gapRows = @($csorted | Where-Object { ($_.照合 -like '取りこぼし*' -or $_.照合 -like 'スキップ*' -or $_.照合 -like '一致*') -and $_.判定 -and $gapOrder.ContainsKey([string]$_.判定) } |
+                     Sort-Object @{ Expression = { $gapOrder[[string]$_.判定] } }, @{ Expression = { $_.受信日時 }; Descending = $true })
+        $gapLinkRows = @($csorted | Where-Object { $_.照合 -like '一致*' -and [string]$_.判定 -eq '要確認（リンク）' } | Sort-Object @{ Expression = { $_.受信日時 }; Descending = $true })
+        $gapOut = @($gapRows | Where-Object { @('対象外', 'スキップ', 'エラー') -contains [string]$_.判定 }).Count
+        $gapChk = @($gapRows | Where-Object { [string]$_.判定 -eq '要確認' }).Count
+        $gapMan = @($gapRows | Where-Object { [string]$_.判定 -eq '手作業で確認' }).Count
+        $gapCols = @('判定', '受信日時', '差出人', '件名', 'フォルダ', '理由', '添付ファイル')
+        $topBoxes = @()
+        if ($gapRows.Count -gt 0) {
+            $topBoxes += [pscustomobject]@{
+                Title = "人は処理したが、ツールは自動では処理しないメール：$($gapRows.Count) 件（ツールがはじいた $gapOut 件／要確認 $gapChk 件／手作業で確認 $gapMan 件）"
+                Lead  = '人の控えにはあるのに、ツールにまかせると、コピーも保存もされないメールです。「判定」が「対象外」のものは、ツールが請求書ではないと見て、はじいたメールです。「フォルダ」は、人の控えの月です。'
+                Kind  = 'amber'; Rows = $gapRows; Cols = $gapCols; Fold = $false
+            }
+        }
+        if ($gapLinkRows.Count -gt 0) {
+            $topBoxes += [pscustomobject]@{
+                Title = "人は処理したが、ツールは「要確認（リンク）」としたメール：$($gapLinkRows.Count) 件"
+                Lead  = 'リンクから受け取る請求書です。ツールは見つけて知らせるだけで、自動では受け取れません（人がリンクを開いて保存します）。'
+                Kind  = 'blue'; Rows = $gapLinkRows; Cols = $gapCols; Fold = $true
+            }
+        }
         $htmlPath = Join-Path $logDir ("照合_$stamp.html")
         $csvPath  = Join-Path $logDir ("照合_$stamp.csv")
         $note = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメールで、人が処理したもの $($human.Count) 件と、ツールが拾うものを、メールの識別番号で1通ずつ突き合わせました（何も変更していません）。" +
                 "一致 $nMatch 件／取りこぼし $nMiss 件／元のメールが見つからない $nGone 件／スキップ $nSkip 件／ツールだけ $nOnly 件。" +
                 "「分類項目」は元のメールに、「控えの分類項目」は控えのフォルダのコピーに付いているものです。" +
                 "採点：$scoreText（添付で処理する $sPdf 件＋リンクの候補 $sLink 件。「採点」の列が × のメールが、足りない分です）。" +
-                "人はまだ処理していないが、請求書と思われるメールは $($hotRows.Count) 件（いちばん上の赤い表）。"
+                "人はまだ処理していないが、請求書と思われるメールは $($hotRows.Count) 件（いちばん上の赤い表）。" +
+                "逆に、人は処理したが、ツールは自動では処理しないメールは $($gapRows.Count) 件（黄色の表。はじいた $gapOut 件／要確認 $gapChk 件／手作業で確認 $gapMan 件）、リンクの入口どまりは $($gapLinkRows.Count) 件（青い表）。"
         if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('人の処理', '照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル', '見出し' | Where-Object { $UseTitle -or $_ -ne '見出し' }) $hotRows "人はまだ処理していないが、請求書と思われるメール：$($hotRows.Count) 件（フラグが「なし」＝まだ手つかず。「完了」＝完了になっているが、控えが見当たらない）" @('受信日時', '差出人', '件名', '添付ファイル', 'フラグ', '分類項目', '請求日', '理由')
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('人の処理', '照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル', '見出し' | Where-Object { $UseTitle -or $_ -ne '見出し' }) $hotRows "人はまだ処理していないが、請求書と思われるメール：$($hotRows.Count) 件（フラグが「なし」＝まだ手つかず。「完了」＝完了になっているが、控えが見当たらない）" @('受信日時', '差出人', '件名', '添付ファイル', 'フラグ', '分類項目', '請求日', '理由') $topBoxes
 
         Write-Host ''
         Write-Host '================ 照合 ================'
@@ -4147,6 +4197,12 @@ else {
         if ($nSkip -gt 0) { Write-Host "  スキップ（設定で飛ばす）   : $nSkip 件" }
         Write-Host "ツールだけが拾ったメール     : $nOnly 件（人はまだ処理していない、または請求書ではない）" -ForegroundColor $(if ($nOnly) { 'Yellow' } else { 'Gray' })
         if ($nDiff -gt 0) { Write-Host "※ 識別番号は同じだが、件名か受信日時が控えと違うもの: $nDiff 件" -ForegroundColor Yellow }
+        Write-Host ''
+        Write-Host '---- 人は処理したが、ツールは自動では処理しないメール（一覧の黄色・青の表） ----'
+        Write-Host "  ツールがはじいた（対象外など） : $gapOut 件" -ForegroundColor $(if ($gapOut) { 'Red' } else { 'Gray' })
+        Write-Host "  要確認                         : $gapChk 件" -ForegroundColor $(if ($gapChk) { 'Yellow' } else { 'Gray' })
+        Write-Host "  手作業で確認                   : $gapMan 件"
+        Write-Host "  要確認（リンク）               : $($gapLinkRows.Count) 件（リンクから受け取る請求書。自動では受け取れません）"
         # 採点（人が処理したメールを、「添付で処理する」＋「リンクの候補」でどこまで拾えたか）
         Write-Host ''
         Write-Host '---- 採点（人が処理したメールを、ツールがどこまで拾えたか） ----'
