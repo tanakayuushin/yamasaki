@@ -27,6 +27,8 @@
     "ReplaceResent": true,
     "ResendKeywords": ["再送", "再発行", "再提出", "訂正", "修正", "差替", "差し替え", "差しかえ", "改訂"],
     "ResendWithinDays": 31,
+    "ReissueWithinDays": 10,
+    "IgnoreLinkExtensions": ["png", "gif", "jpg", "jpeg", "bmp", "svg", "webp", "ico", "css", "js"],
     "Keyword1": [
       "請求"
     ],
@@ -182,6 +184,9 @@
   },
   "Reset": {
     "AllItems": false
+  },
+  "Cache": {
+    "Folder": ""
   },
   "Log": {
     "Folder": "..\\結果"

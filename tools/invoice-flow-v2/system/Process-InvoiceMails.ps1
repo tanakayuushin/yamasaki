@@ -10,7 +10,7 @@
     【リンクの入口】添付がない（または添付は請求書でない）メール
         要確認（リンク） … 件名・本文に「請求」があり、請求書を受け取るリンクらしきものがある
   「処理する」のメールだけ、予定の一覧を見せたあと yes でコピー・格納・分類を行う。
-  一度文字認識した添付の結果は system\ocr_cache に記録し、次からは読み直さない。
+  一度文字認識した添付の結果は、このパソコンの決まった場所（%LOCALAPPDATA%\請求メール処理\ocr_cache）に記録し、次からは読み直さない。
 
   -Check を付けると「答え合わせ」：人が処理済みのメール（控えのフォルダ）を同じ判定に通して一覧にする（何も変更しない）。
   Windows PowerShell 5.1 と、デスクトップ版（従来の）Outlook が必要。
@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-26'
+$ToolVersion = '2026-12-22-27'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -951,6 +951,30 @@ function Get-ResendKey {
     return $t.ToLower()
 }
 
+# --- 「再送」「訂正」の言葉がない出し直し ---
+#   同じ差出人から、数日のうちに、ファイル名が「前の名前＋付け足し」の請求書が届いたとき（例：「請求書_INV-0001234567.pdf」→「請求書_INV-0001234567（1月末請求）.pdf」）
+#   条件：前の名前に、6けた以上の番号（請求書の番号など。日付は数えない）が入っている／付け足しが「追加」「第2回」などではない
+$ReissueDays = 10
+if ($null -ne $Flow.ReissueWithinDays) { $ReissueDays = [int]$Flow.ReissueWithinDays }
+function Test-ReissuePair {
+    param($Fa, $Fb, $RowA, $RowB)
+    if ($ReissueDays -le 0) { return $false }
+    $ta = Get-RowTime $RowA
+    $tb = Get-RowTime $RowB
+    if ($ta -eq [datetime]::MinValue -or $tb -le $ta -or ($tb - $ta).TotalDays -gt $ReissueDays) { return $false }
+    $ka = Get-ResendKey ([string]$Fa.OrgName) $true
+    $kb = Get-ResendKey ([string]$Fb.OrgName) $true
+    if (-not $ka -or -not $kb -or $kb.Length -le $ka.Length -or -not $kb.StartsWith($ka, [StringComparison]::Ordinal)) { return $false }
+    # 番号：日付（20261130、2026年11月、261130 など）を除いて、6けた以上の数字が残るか
+    $num = $ka -replace '20\d\d(?:0[1-9]|1[0-2])(?:[0-3]\d)?', ' '
+    $num = $num -replace '(?<!\d)\d\d(?:0[1-9]|1[0-2])[0-3]\d(?!\d)', ' '
+    if ($num -notmatch '\d{6,}') { return $false }
+    # 付け足しが「追加」「別」「第2回」などのときは、別の請求書
+    $extra = $kb.Substring($ka.Length)
+    if ($extra -match '追加|別|その\d|第?\d+(?:回|期|号|次)') { return $false }
+    return $true
+}
+
 # 一覧の行の受信日時（文字）を日時にする
 function Get-RowTime {
     param($Row)
@@ -1611,7 +1635,7 @@ function Set-DistinctNames {
     $changed = $false
     foreach ($g in @($files | Group-Object { ([string]$_.Name).ToLower() })) {
         if ($g.Count -lt 2) { continue }
-        $members = @($g.Group)
+        $members = @($g.Group | ForEach-Object { $_ })
         # それぞれの元のファイル名の言葉と、その言葉が出てくる添付の数
         $lists = @{}
         $countOf = @{}
@@ -1694,6 +1718,91 @@ function Get-FilterValue {
     return $v
 }
 
+# --- 一覧（HTML）の見た目：判定などの値ごとの色分け ---
+#   Kind：do（緑）／chk（黄）／lnk（青）／man（だいだい）／err（赤）／done（灰）／skip（うすい灰）／out（うすい字）／hot（赤い強調）
+function Get-ValueKind {
+    param([string]$Col, [string]$Value)
+    $v = [string]$Value
+    if (-not $v) { return '' }
+    if ($Col -eq '照合') {
+        if ($v -like '一致*') { return 'do' }
+        if ($v -like 'ツールだけ*') { return 'chk' }
+        if ($v -like '取りこぼし*') { return 'err' }
+        if ($v -like 'スキップ*') { return 'skip' }
+        return 'out'
+    }
+    if ($Col -eq '採点') { if ($v.StartsWith('○')) { return 'do' } else { return 'err' } }
+    if ($Col -eq '優先度') { if ($v.StartsWith('高')) { return 'hot' } elseif ($v.StartsWith('中')) { return 'chk' } else { return 'out' } }
+    if ($Col -eq '結果') { if ($v -like '完了*') { return 'do' } elseif ($v -like 'エラー*') { return 'err' } else { return '' } }
+    if ($Col -eq '判定') {
+        if ($v -eq '処理する') { return 'do' }
+        if ($v -eq '要確認（リンク）') { return 'lnk' }
+        if ($v -like '要確認*') { return 'chk' }
+        if ($v -eq '手作業で確認') { return 'man' }
+        if ($v -eq 'エラー') { return 'err' }
+        if ($v -eq '処理済み') { return 'done' }
+        if ($v -eq 'スキップ') { return 'skip' }
+        if ($v -eq '対象外') { return 'out' }
+        if ($v -eq 'メールを取り除く' -or $v -eq '分類を外す') { return 'chk' }
+        if ($v -eq 'ファイルを取り出す') { return 'man' }
+        return 'out'
+    }
+    return ''
+}
+# 数のボタンを並べる順（見てほしい順）
+function Get-ValueRank {
+    param([string]$Col, [string]$Value)
+    $v = [string]$Value
+    $order = @()
+    if ($Col -eq '判定') { $order = @('処理する', '要確認', '要確認（リンク）', '手作業で確認', 'エラー', 'メールを取り除く', 'ファイルを取り出す', '分類を外す', 'スキップ', '処理済み', '対象外') }
+    elseif ($Col -eq '照合') { $order = @('一致', 'ツールだけ', '取りこぼし', '元のメール', 'スキップ') }
+    for ($i = 0; $i -lt $order.Count; $i++) {
+        if ($Col -eq '判定') { if ($v -eq $order[$i]) { return $i } }
+        elseif ($v.StartsWith($order[$i])) { return $i }
+    }
+    return 99
+}
+# 値の意味（一覧の上の、数のボタンに添える短い説明）
+function Get-ValueHint {
+    param([string]$Col, [string]$Value)
+    $v = [string]$Value
+    if ($Col -eq '判定') {
+        if ($v -eq '処理する') { return 'メールをコピーし、請求書を保存します' }
+        if ($v -eq '要確認（リンク）') { return 'リンクから請求書を受け取るメールのようです' }
+        if ($v -eq '要確認') { return '請求書かどうか、人が見て判断します' }
+        if ($v -eq '手作業で確認') { return '中を確認できません（パスワード付きZIPなど）' }
+        if ($v -eq 'エラー') { return '確認中にエラーが出ました' }
+        if ($v -eq '処理済み') { return '前に処理したメールです（何もしません）' }
+        if ($v -eq 'スキップ') { return '再送・訂正版があるなどで、処理しません' }
+        if ($v -eq '対象外') { return '請求書ではなさそうです' }
+        return ''
+    }
+    if ($Col -eq '照合') {
+        if ($v -like '一致*') { return '人が処理し、ツールも拾ったメール' }
+        if ($v -like 'ツールだけ*') { return 'ツールは拾ったが、人は処理していないメール' }
+        if ($v -like '取りこぼし*') { return '人は処理したが、ツールは拾えなかったメール' }
+        if ($v -like '元のメール*') { return '控えにはあるが、元のメールが見つからない' }
+        if ($v -like 'スキップ*') { return '設定で飛ばしたメール' }
+        return ''
+    }
+    return ''
+}
+
+# 色つきのしるし。「高（請求書と判断）」「×（取りこぼし）」のような値は、はじめの言葉をしるしにして、かっこの中は小さく添える
+function Get-BadgeHtml {
+    param([string]$Col, [string]$Value)
+    $v = [string]$Value
+    $bk = Get-ValueKind $Col $v
+    $main = $v; $sub = ''
+    if ($Col -ne '判定') {
+        $mm = [regex]::Match($v, '^([^（]+)（(.+)）$')
+        if ($mm.Success) { $main = [string]$mm.Groups[1].Value; $sub = [string]$mm.Groups[2].Value }
+    }
+    $cell = "<span class=""b $bk"">$(ConvertTo-HtmlText $main)</span>"
+    if ($sub) { $cell += "<small>$(ConvertTo-HtmlText $sub)</small>" }
+    return $cell
+}
+
 function Write-Report {
     param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @(), $TopRows = @(), [string]$TopTitle = '', [string[]]$TopCols = @())
     $cols = @($Cols)
@@ -1716,126 +1825,311 @@ function Write-Report {
     $csvCols += $cols
     if (@($Rows | Where-Object { $_.リンクURL }).Count -gt 0) { $csvCols += 'リンクURL' }
     $Rows | Select-Object $csvCols | Export-Csv -LiteralPath $CsvPath -NoTypeInformation -Encoding UTF8
+
+    # ---- ここから HTML ----
+    # 画面に出す列：どの行も空の列は出さない。並びは「判定など → 受信日時・差出人・件名 → 理由 → そのほか」（CSV の並びは変えない）
+    $shown = @()
+    foreach ($c in $cols) {
+        $any = $false
+        foreach ($r in $Rows) { if ([string]$r.$c) { $any = $true; break } }
+        if ($any) { $shown += $c }
+    }
+    if ($shown.Count -eq 0) { $shown = $cols }
+    $headCols = @('照合', '採点', '優先度', '判定', '結果')
+    $mailCols = @('受信日時', '差出人', '件名')
+    $moreCols = @('分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '格納先', '見出し')   # はじめは隠しておく列（「くわしい列」）
+    $disp = @()
+    foreach ($c in $headCols) { if ($shown -contains $c) { $disp += $c } }
+    foreach ($c in $mailCols) { if ($shown -contains $c) { $disp += $c } }
+    foreach ($c in $shown) { if ($disp -notcontains $c -and $moreCols -notcontains $c) { $disp += $c } }
+    $hasMore = $false
+    foreach ($c in $shown) { if ($disp -notcontains $c) { $disp += $c; $hasMore = $true } }
+    $badgeCols = @('照合', '採点', '優先度', '判定', '結果')
+    $colClass = @{ '受信日時' = 'dt'; '差出人' = 'from'; '件名' = 'subj'; '理由' = 'why'; '添付ファイル' = 'att'; '格納するファイル名' = 'att'; 'コピー先' = 'cp'; 'フォルダ' = 'nw'; 'フラグ' = 'nw' }
+
+    # 画面の中の小さなプログラム（さがす・並べ替え・行を開く）。動かせない環境でも、一覧と絞り込みのボタンは使える
+    $js = @'
+(function(){
+var d=document,b=d.body;b.className+=' js';
+var t=d.querySelector('table.main');if(!t)return;
+var tb=t.tBodies[0],rows=[].slice.call(tb.rows);
+var q=d.getElementById('q'),cnt=d.getElementById('cnt'),none=d.getElementById('none');
+function upd(){var n=0;for(var i=0;i<rows.length;i++){if(rows[i].offsetParent!==null)n++;}
+if(cnt)cnt.textContent=n+' / '+rows.length;if(none)none.style.display=n?'none':'block';}
+function norm(s){return (s||'').toLowerCase().replace(/\s+/g,'');}
+if(q){q.addEventListener('input',function(){var w=norm(q.value);
+for(var i=0;i<rows.length;i++){var r=rows[i];if(!r._t)r._t=norm(r.textContent);
+if(!w||r._t.indexOf(w)>=0)r.classList.remove('h');else r.classList.add('h');}upd();});}
+var rs=d.getElementById('reset');
+if(rs){rs.addEventListener('click',function(){if(q)q.value='';
+for(var i=0;i<rows.length;i++)rows[i].classList.remove('h');
+var a=d.querySelectorAll('input.fr');for(var j=0;j<a.length;j++){if(/a$/.test(a[j].id))a[j].checked=true;}upd();});}
+var fr=d.querySelectorAll('input.fr');for(var k=0;k<fr.length;k++)fr[k].addEventListener('change',upd);
+var mc=d.getElementById('morecols');if(mc)mc.addEventListener('change',upd);
+tb.addEventListener('click',function(e){var x=e.target;
+while(x&&x!==tb){if(x.tagName==='A')return;if(x.tagName==='TR')break;x=x.parentNode;}
+if(!x||x===tb)return;var s=window.getSelection?String(window.getSelection()):'';if(s)return;
+x.classList.toggle('open');});
+var ths=t.tHead?t.tHead.rows[0].cells:[];
+function key(r,i){var c=r.cells[i];var s=c?c.textContent.replace(/^\s+|\s+$/g,''):'';return s;}
+for(var h=0;h<ths.length;h++){(function(i){var th=ths[i];th.addEventListener('click',function(){
+var asc=th.getAttribute('data-s')!=='a';
+for(var m=0;m<ths.length;m++)ths[m].removeAttribute('data-s');
+th.setAttribute('data-s',asc?'a':'d');
+var num=th.className.indexOf('no')>=0;
+rows.sort(function(x,y){var a=key(x,i),c=key(y,i);var v;
+if(num){v=(parseFloat(a)||0)-(parseFloat(c)||0);}else{v=a<c?-1:(a>c?1:0);}
+return asc?v:-v;});
+for(var n=0;n<rows.length;n++)tb.appendChild(rows[n]);});})(h);}
+upd();
+})();
+'@
+    $js = ($js -replace "`r`n", "`n").Trim()
+    $jsHash = ''
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $jsHash = [Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($js)))
+        $sha.Dispose()
+    } catch { $jsHash = '' }
+    $csp = "default-src 'none'; style-src 'unsafe-inline'"
+    if ($jsHash) { $csp += "; script-src 'sha256-$jsHash'" }
+
     $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('<!doctype html>' + "`n" + '<html lang="ja"><head><meta charset="utf-8">' + "`n")
+    [void]$sb.Append('<meta http-equiv="Content-Security-Policy" content="' + $csp + '">' + "`n")
+    [void]$sb.Append('<meta name="viewport" content="width=device-width,initial-scale=1">' + "`n")
+    [void]$sb.Append('<title>' + (ConvertTo-HtmlText $Title) + '</title>' + "`n")
     [void]$sb.Append(@'
-<!doctype html>
-<html lang="ja"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<title>請求メール処理</title>
 <style>
-body{margin:0;padding:16px;background:#f5f6f8;color:#1d2330;font:14px/1.6 "Yu Gothic UI","Meiryo",sans-serif}
-h1{font-size:20px;margin:0 0 4px}.note{color:#5d6473;margin:0 0 12px}
-table{border-collapse:collapse;width:100%;background:#fff}
-th,td{border:1px solid #dde1e7;padding:6px 8px;text-align:left;vertical-align:top;word-break:break-all}
-th{background:#eef1f5;white-space:nowrap}
-tr.do td.k{background:#e3f2e5;font-weight:700}
-tr.skip td.k{background:#fff4d6}
-tr.done td{color:#5d6473}
-tr.done td.k{background:#dfe3e8;font-weight:700}
-tr.manual td.k{background:#ffd9b3;font-weight:700}
-tr.check td.k{background:#fff1a8;font-weight:700}
-a{color:#0b57d0}td.no{white-space:nowrap;text-align:right}
-tr.out td{color:#7a808c}
-h2{font-size:16px;margin:18px 0 6px}
-table.top{margin-bottom:8px;border:2px solid #d9534f}
-table.top th{background:#f8d7d5}
-tr.hot td{background:#fdeceb}
-tr.hot td.k{background:#f5b5b1;font-weight:700}
-.ok{color:#2e7d32;font-weight:700}.ng{color:#c62828;font-weight:700}
-.fr{position:absolute;opacity:0;pointer-events:none}
-.flt{margin:8px 0;padding:8px 10px;background:#fff;border:1px solid #dde1e7}
-.flt div{margin:3px 0}.flt b{display:inline-block;min-width:7em}
-.flt label{display:inline-block;margin:2px 4px 2px 0;padding:1px 10px;border:1px solid #b9c0cc;border-radius:12px;cursor:pointer;background:#f5f6f8}
+*{box-sizing:border-box}
+body{margin:0;padding:20px 24px 48px;background:#f3f4f7;color:#1c2330;font:14px/1.6 "Yu Gothic UI","Meiryo","Hiragino Kaku Gothic ProN",sans-serif}
+a{color:#0b57d0}
+h1{font-size:22px;margin:0 0 6px;font-weight:700}
+h2{font-size:16px;margin:26px 0 8px;font-weight:700}
+.note{margin:0 0 14px;padding:10px 14px;background:#fff;border:1px solid #dfe3e9;border-left:4px solid #5b6b84;border-radius:6px;color:#333b4a}
+details.help{margin:0 0 14px;background:#fff;border:1px solid #dfe3e9;border-radius:6px}
+details.help summary{padding:8px 14px;cursor:pointer;color:#0b57d0}
+details.help ul{margin:0;padding:2px 14px 12px 34px;color:#333b4a}
+details.help li{margin:2px 0}
+.fr,.cb{position:absolute;opacity:0;pointer-events:none}
+.cards{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 12px}
+.card{display:block;min-width:150px;max-width:260px;flex:1 1 150px;padding:10px 14px;background:#fff;border:1px solid #dfe3e9;border-top:4px solid #9aa3b2;border-radius:8px;cursor:pointer}
+.card:hover{border-color:#8f99ab}
+.card .n{display:block;font-size:26px;line-height:1.2;font-weight:700}
+.card .n small{font-size:13px;font-weight:400;color:#5d6473;margin-left:2px}
+.card .t{display:block;font-weight:700}
+.card .s{display:block;font-size:12px;color:#5d6473;line-height:1.4}
+.card.k-do{border-top-color:#2e9c4f}.card.k-chk{border-top-color:#d9a400}.card.k-lnk{border-top-color:#2f6fde}
+.card.k-man{border-top-color:#e0711b}.card.k-err{border-top-color:#d43a34}.card.k-done{border-top-color:#8d96a6}
+.card.k-skip{border-top-color:#b8bfca}.card.k-out{border-top-color:#c9ced7}.card.k-all{border-top-color:#1c2330}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 10px;padding:10px 14px;background:#fff;border:1px solid #dfe3e9;border-radius:8px}
+.bar .jsonly{display:none}
+.js .bar .jsonly{display:inline-flex;align-items:center;gap:6px}
+#q{width:280px;max-width:60vw;padding:6px 10px;font:inherit;border:1px solid #aab2c0;border-radius:6px}
+#reset{padding:6px 12px;font:inherit;background:#f3f4f7;border:1px solid #aab2c0;border-radius:6px;cursor:pointer}
+#reset:hover{background:#e6e9ef}
+.tog{display:inline-block;padding:5px 12px;border:1px solid #aab2c0;border-radius:6px;background:#f3f4f7;cursor:pointer}
+.tog .on{display:none}
+#morecols:checked~.bar .tog{background:#1c2330;color:#fff;border-color:#1c2330}
+#morecols:checked~.bar .tog .on{display:inline}
+#morecols:checked~.bar .tog .off{display:none}
+#morecols:not(:checked)~table.main .x{display:none}
+details.flt{flex:1 1 100%;margin:0}
+details.flt summary{cursor:pointer;color:#0b57d0}
+details.flt div{margin:6px 0 0}
+details.flt b{display:inline-block;min-width:8em}
+.pill{display:inline-block;margin:2px 4px 2px 0;padding:1px 10px;border:1px solid #b9c0cc;border-radius:12px;cursor:pointer;background:#f5f6f8}
+#none{display:none;margin:10px 0;padding:14px;background:#fff;border:1px dashed #aab2c0;border-radius:8px;color:#5d6473}
+table{border-collapse:separate;border-spacing:0;width:100%;background:#fff;border:1px solid #dfe3e9;border-radius:8px}
+th,td{padding:7px 9px;text-align:left;vertical-align:top;border-bottom:1px solid #e6e9ee;word-break:break-word;overflow-wrap:anywhere}
+th{position:sticky;top:0;z-index:2;background:#e9edf3;white-space:nowrap;font-weight:700;border-bottom:1px solid #cfd5de}
+.js table.main th{cursor:pointer}
+.js table.main th:hover{background:#dde3ec}
+th[data-s=a]:after{content:" ▲";font-size:11px}
+th[data-s=d]:after{content:" ▼";font-size:11px}
+tr.r:hover td{background:#f6f8fb}
+tr.r.h{display:none}
+td.no{white-space:nowrap;text-align:right;color:#5d6473}
+td.dt,td.nw{white-space:nowrap}
+td.from{min-width:9em}td.subj{min-width:12em}td.why{min-width:13em}td.att{min-width:10em}td.cp{min-width:7em}
+td.bc{white-space:nowrap}
+.js tr.r{cursor:pointer}
+.js tr.r:not(.open) td .c{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.b{display:inline-block;padding:1px 9px;border-radius:11px;font-weight:700;font-size:13px;white-space:nowrap;background:#eceff3;color:#3b4454}
+.b.do{background:#dff3e3;color:#1c6b33}.b.chk{background:#fff0bf;color:#735300}.b.lnk{background:#e0ebff;color:#1a4fb0}
+.b.man{background:#ffe2cc;color:#9a4508}.b.err{background:#fddcda;color:#b3261e}.b.done{background:#e6e9ee;color:#4c5565}
+.b.skip{background:#eef0f3;color:#6a7282}.b.out{background:#f1f2f5;color:#7a808c;font-weight:400}.b.hot{background:#d43a34;color:#fff}
+td.bc small{display:block;margin-top:2px;font-size:12px;color:#5d6473;white-space:normal;min-width:9em}
+tr.k-do td:first-child{box-shadow:inset 4px 0 0 #2e9c4f}
+tr.k-chk td:first-child{box-shadow:inset 4px 0 0 #d9a400}
+tr.k-lnk td:first-child{box-shadow:inset 4px 0 0 #2f6fde}
+tr.k-man td:first-child{box-shadow:inset 4px 0 0 #e0711b}
+tr.k-err td:first-child{box-shadow:inset 4px 0 0 #d43a34}
+tr.k-hot td:first-child{box-shadow:inset 4px 0 0 #d43a34}
+tr.k-hot td{background:#fff5f4}
+tr.k-done td,tr.k-out td,tr.k-skip td{color:#6a7282}
+tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
+.topbox{margin:0 0 18px;padding:12px 14px 14px;background:#fff5f4;border:1px solid #f0b8b4;border-left:4px solid #d43a34;border-radius:8px}
+.topbox h2{margin:0 0 8px;color:#b3261e}
+.topbox table{border-color:#f0c9c6}
+.topbox th{position:static;background:#fbe3e1}
+@media print{body{background:#fff;padding:0}.bar,.cards,details.help{display:none}th{position:static}}
 </style></head><body>
 '@)
-    [void]$sb.Append("<h1>$(ConvertTo-HtmlText $Title)</h1><p class=""note"">$(ConvertTo-HtmlText $Note)</p>")
+    [void]$sb.Append("<h1>$(ConvertTo-HtmlText $Title)</h1>")
+    if ($Note) { [void]$sb.Append("<p class=""note"">$(ConvertTo-HtmlText $Note)</p>") }
     # 番号と、Outlook での場所を、一覧と同じ名前の .ids ファイルに控える
     if ($hasNo) {
         try { [System.IO.File]::WriteAllLines([IO.Path]::ChangeExtension($HtmlPath, '.ids'), $idLines.ToArray(), (New-Object System.Text.UTF8Encoding($false))) } catch { }
-        [void]$sb.Append('<p class="note">番号か件名をクリックすると、そのメールが Outlook で開きます（はじめに1回だけ「リンクを使えるようにする.bat」が必要です）。クリックで開けないときは、「メールを開く.bat」で番号を入力してください。メールの中の、請求書を受け取るリンクの URL は、同じ名前の CSV の「リンクURL」の列にあります。</p>')
     }
+    # 使い方（たたんでおく）
+    [void]$sb.Append('<details class="help"><summary>この画面の使い方（メールの開き方・絞り込み・さがす・並べ替え）</summary><ul>')
+    [void]$sb.Append('<li>上の数のボタンを押すと、その行だけを表示します。「すべて」で元に戻ります。</li>')
+    [void]$sb.Append('<li>「さがす」に文字を入れると、その文字がある行だけを表示します（差出人・件名・ファイル名など）。</li>')
+    [void]$sb.Append('<li>表の見出し（「受信日時」など）を押すと、その列で並べ替えます。もう一度押すと逆の順になります。</li>')
+    [void]$sb.Append('<li>長い文は3行までで切っています。行を押すと、その行の全部が見えます。</li>')
+    [void]$sb.Append('<li>「くわしい列」を押すと、分類項目・フラグ・請求日などの列も出ます。</li>')
+    if ($hasNo) {
+        [void]$sb.Append('<li>番号か件名を押すと、そのメールが Outlook で開きます（はじめに1回だけ「リンクを使えるようにする.bat」が必要です）。開けないときは、「メールを開く.bat」で番号を入力してください。</li>')
+        [void]$sb.Append('<li>メールの中の、請求書を受け取るリンクの URL は、同じ名前の CSV の「リンクURL」の列にあります。</li>')
+    }
+    [void]$sb.Append('</ul></details>')
+
     # いちばん上に出す、別の表（照合：人はまだ処理していないが、請求書と思われるメール）
-    $topList = @($TopRows)
+    $topList = @($TopRows | ForEach-Object { $_ })
     if ($topList.Count -gt 0 -and @($TopCols).Count -gt 0) {
-        [void]$sb.Append("<h2>$(ConvertTo-HtmlText $TopTitle)</h2><table class=""top""><tr>")
+        [void]$sb.Append("<div class=""topbox""><h2>$(ConvertTo-HtmlText $TopTitle)</h2><table><thead><tr>")
         if ($hasNo) { [void]$sb.Append('<th>番号</th>') }
         foreach ($c in $TopCols) { [void]$sb.Append("<th>$(ConvertTo-HtmlText $c)</th>") }
-        [void]$sb.Append('</tr>')
+        [void]$sb.Append('</tr></thead><tbody>')
         foreach ($r in $topList) {
-            [void]$sb.Append('<tr class="hot">')
+            [void]$sb.Append('<tr>')
             $href = Get-MailHref $r
             if ($hasNo) { [void]$sb.Append((Get-NoCell $r $noMap $href)) }
-            $first = $true
             foreach ($c in $TopCols) {
-                $td = ConvertTo-HtmlText ([string]$r.$c)
-                if ($c -eq '件名' -and $href) { $td = "<a href=""$href"">$td</a>" }
-                if ($first) { [void]$sb.Append("<td class=""k"">$td</td>"); $first = $false } else { [void]$sb.Append("<td>$td</td>") }
+                $v = [string]$r.$c
+                $td = ConvertTo-HtmlText $v
+                if ($c -eq '件名' -and $href -and $v) { $td = "<a href=""$href"">$td</a>" }
+                $cc = [string]$colClass[$c]
+                if ($badgeCols -contains $c -and $v) {
+                    [void]$sb.Append('<td class="bc">' + (Get-BadgeHtml $c $v) + '</td>')
+                } else { [void]$sb.Append("<td class=""$cc"">$td</td>") }
             }
             [void]$sb.Append('</tr>')
         }
-        [void]$sb.Append('</table><h2>すべての一覧</h2>')
+        [void]$sb.Append('</tbody></table></div><h2>すべての一覧</h2>')
     }
-    # 絞り込みのボタン（判定・照合などの値ごとに、その行だけを表示する。スクリプトは使わず、CSS だけで切り替える）
+
+    # 絞り込み（判定・照合などの値ごとに、その行だけを表示する。スクリプトなしでも動くように、CSS で切り替える）
+    #   いちばん大事な列（照合、なければ判定）は、数の大きなボタン。ほかの列は「ほかの条件」にたたむ
     $fGroups = @()
     $fi = 0
-    foreach ($fc in @('照合', '採点', '優先度', '判定', 'フラグ', '分類項目', '控えの分類項目')) {
+    foreach ($fc in @('照合', '判定', '採点', '優先度', 'フラグ', '分類項目', '控えの分類項目')) {
         if ($cols -notcontains $fc) { continue }
         $vals = @($Rows | ForEach-Object { Get-FilterValue $_ $fc } | Group-Object | Sort-Object Count -Descending)
         if ($vals.Count -lt 2 -or $vals.Count -gt 14) { continue }
+        if ($fc -eq '照合' -or $fc -eq '判定') { $vals = @($vals | Sort-Object @{ Expression = { Get-ValueRank $fc ([string]$_.Name) } }, @{ Expression = { $_.Count }; Descending = $true }) }
         $map = @{}
         $vi = 0
         foreach ($g in $vals) { $map[[string]$g.Name] = $vi; $vi++ }
         $fGroups += [pscustomobject]@{ Col = $fc; Id = ('f' + $fi); Vals = $vals; Map = $map }
         $fi++
     }
-    if ($fGroups.Count -gt 0) {
-        $css = New-Object System.Text.StringBuilder
-        $inp = New-Object System.Text.StringBuilder
-        $lab = New-Object System.Text.StringBuilder
-        $on = '{background:#1d2330;color:#fff;border-color:#1d2330}'
-        foreach ($fg in $fGroups) {
-            $all = [string]$fg.Id + 'a'
-            [void]$inp.Append('<input class="fr" type="radio" name="' + $fg.Id + '" id="' + $all + '" checked>')
-            [void]$css.Append('#' + $all + ':checked~.flt label[for=' + $all + ']' + $on)
-            [void]$lab.Append('<div><b>' + (ConvertTo-HtmlText $fg.Col) + '</b><label for="' + $all + '">すべて</label>')
-            foreach ($g in $fg.Vals) {
-                $id = [string]$fg.Id + 'v' + [string]$fg.Map[[string]$g.Name]
-                [void]$inp.Append('<input class="fr" type="radio" name="' + $fg.Id + '" id="' + $id + '">')
-                [void]$css.Append('#' + $id + ':checked~.flt label[for=' + $id + ']' + $on)
-                [void]$css.Append('#' + $id + ':checked~table.main tr.r:not(.' + $id + '){display:none}')
-                [void]$lab.Append('<label for="' + $id + '">' + (ConvertTo-HtmlText ([string]$g.Name)) + '（' + [string]$g.Count + '）</label>')
-            }
-            [void]$lab.Append('</div>')
+    $total = @($Rows | ForEach-Object { $_ }).Count
+    $css = New-Object System.Text.StringBuilder
+    $inp = New-Object System.Text.StringBuilder
+    $cards = New-Object System.Text.StringBuilder
+    $pills = New-Object System.Text.StringBuilder
+    $on = '{background:#1c2330;color:#fff;border-color:#1c2330}'
+    $cardOn = '{background:#1c2330;border-color:#1c2330;color:#fff}'
+    $gi = 0
+    foreach ($fg in $fGroups) {
+        $all = [string]$fg.Id + 'a'
+        $isMain = ($gi -eq 0)
+        $gi++
+        [void]$inp.Append('<input class="fr" type="radio" name="' + $fg.Id + '" id="' + $all + '" checked>')
+        if ($isMain) {
+            [void]$css.Append('#' + $all + ':checked~.cards label[for=' + $all + ']' + $cardOn)
+            [void]$css.Append('#' + $all + ':checked~.cards label[for=' + $all + '] .s,#' + $all + ':checked~.cards label[for=' + $all + '] small{color:#d5dae3}')
+            [void]$cards.Append('<label class="card k-all" for="' + $all + '"><span class="n">' + [string]$total + '<small>件</small></span><span class="t">すべて</span><span class="s">' + (ConvertTo-HtmlText $fg.Col) + 'で絞り込まずに、全部を表示</span></label>')
+        } else {
+            [void]$css.Append('#' + $all + ':checked~.bar label[for=' + $all + ']' + $on)
+            [void]$pills.Append('<div><b>' + (ConvertTo-HtmlText $fg.Col) + '</b><label class="pill" for="' + $all + '">すべて</label>')
         }
-        [void]$sb.Append('<style>' + $css.ToString() + '</style>' + $inp.ToString())
-        [void]$sb.Append('<div class="flt"><div>ボタンを押すと、その行だけを表示します（いくつかを組み合わせることもできます。「すべて」で元に戻ります）。</div>' + $lab.ToString() + '</div>')
+        foreach ($g in $fg.Vals) {
+            $id = [string]$fg.Id + 'v' + [string]$fg.Map[[string]$g.Name]
+            $gname = [string]$g.Name
+            [void]$inp.Append('<input class="fr" type="radio" name="' + $fg.Id + '" id="' + $id + '">')
+            [void]$css.Append('#' + $id + ':checked~table.main tr.r:not(.' + $id + '){display:none}')
+            if ($isMain) {
+                $kind = Get-ValueKind $fg.Col $gname
+                if (-not $kind) { $kind = 'out' }
+                $hint = Get-ValueHint $fg.Col $gname
+                [void]$css.Append('#' + $id + ':checked~.cards label[for=' + $id + ']' + $cardOn)
+                [void]$css.Append('#' + $id + ':checked~.cards label[for=' + $id + '] .s,#' + $id + ':checked~.cards label[for=' + $id + '] small{color:#d5dae3}')
+                [void]$cards.Append('<label class="card k-' + $kind + '" for="' + $id + '"><span class="n">' + [string]$g.Count + '<small>件</small></span><span class="t">' + (ConvertTo-HtmlText $gname) + '</span><span class="s">' + (ConvertTo-HtmlText $hint) + '</span></label>')
+            } else {
+                [void]$css.Append('#' + $id + ':checked~.bar label[for=' + $id + ']' + $on)
+                [void]$pills.Append('<label class="pill" for="' + $id + '">' + (ConvertTo-HtmlText $gname) + '（' + [string]$g.Count + '）</label>')
+            }
+        }
+        if (-not $isMain) { [void]$pills.Append('</div>') }
     }
-    [void]$sb.Append('<table class="main"><tr>')
-    if ($hasNo) { [void]$sb.Append('<th>番号</th>') }
-    foreach ($c in $cols) { [void]$sb.Append("<th>$(ConvertTo-HtmlText $c)</th>") }
-    [void]$sb.Append('</tr>')
+    if ($css.Length -gt 0) { [void]$sb.Append('<style>' + $css.ToString() + '</style>') }
+    [void]$sb.Append($inp.ToString())
+    if ($hasMore) { [void]$sb.Append('<input class="cb" type="checkbox" id="morecols">') }
+    if ($cards.Length -gt 0) { [void]$sb.Append('<div class="cards">' + $cards.ToString() + '</div>') }
+    [void]$sb.Append('<div class="bar">')
+    [void]$sb.Append('<span class="jsonly"><label for="q">さがす</label><input id="q" type="search" placeholder="差出人・件名・ファイル名など" autocomplete="off"></span>')
+    [void]$sb.Append('<span class="jsonly">表示 <b id="cnt"></b> 件</span>')
+    if ($hasMore) { [void]$sb.Append('<label class="tog" for="morecols"><span class="off">くわしい列を出す</span><span class="on">くわしい列をしまう</span></label>') }
+    [void]$sb.Append('<span class="jsonly"><button id="reset" type="button">絞り込みをやめる</button></span>')
+    if ($pills.Length -gt 0) { [void]$sb.Append('<details class="flt"><summary>ほかの条件で絞り込む</summary>' + $pills.ToString() + '</details>') }
+    [void]$sb.Append('</div>')
+
+    # 一覧の表
+    [void]$sb.Append('<table class="main"><thead><tr>')
+    if ($hasNo) { [void]$sb.Append('<th class="no">番号</th>') }
+    $moreStart = $false
+    foreach ($c in $disp) {
+        $x = ''
+        if ($moreCols -contains $c) { $x = ' class="x"' }
+        [void]$sb.Append("<th$x>$(ConvertTo-HtmlText $c)</th>")
+    }
+    [void]$sb.Append('</tr></thead><tbody>')
     foreach ($r in $Rows) {
-        $cls = 'out'
-        if ($r.照合 -eq '一致') { $cls = 'do' } elseif ($r.照合 -like 'ツールだけ*' -and ([string]$r.優先度) -like '高*') { $cls = 'hot' } elseif ($r.照合 -like 'ツールだけ*') { $cls = 'check' } elseif ($r.照合 -like 'スキップ*') { $cls = 'skip' } elseif ($r.照合) { $cls = 'manual' }
-        elseif ($r.判定 -eq '処理する') { $cls = 'do' } elseif ($r.判定 -like '要確認*') { $cls = 'check' } elseif ($r.判定 -eq '手作業で確認' -or $r.判定 -eq 'エラー') { $cls = 'manual' } elseif ($r.判定 -eq 'メールを取り除く') { $cls = 'check' } elseif ($r.判定 -eq 'ファイルを取り出す') { $cls = 'skip' } elseif ($r.判定 -eq 'スキップ') { $cls = 'skip' } elseif ($r.判定 -eq '処理済み') { $cls = 'done' }
-        $cls += ' r'
+        # 行の色（左の帯）：照合の一覧は「照合」、そのほかは「判定」で決める
+        $kind = 'out'
+        if ($r.照合) {
+            $kind = Get-ValueKind '照合' ([string]$r.照合)
+            if ($r.照合 -like 'ツールだけ*' -and ([string]$r.優先度) -like '高*') { $kind = 'hot' }
+        } elseif ($r.判定) { $kind = Get-ValueKind '判定' ([string]$r.判定) }
+        if (-not $kind) { $kind = 'out' }
+        $cls = 'r k-' + $kind
         foreach ($fg in $fGroups) { $cls += ' ' + [string]$fg.Id + 'v' + [string]$fg.Map[(Get-FilterValue $r $fg.Col)] }
         [void]$sb.Append("<tr class=""$cls"">")
         $href = Get-MailHref $r
         if ($hasNo) { [void]$sb.Append((Get-NoCell $r $noMap $href)) }
-        $first = $true
-        foreach ($c in $cols) {
+        foreach ($c in $disp) {
             $v = [string]$r.$c
             $td = ConvertTo-HtmlText $v
-            if ($c -eq '結果' -and $v) {
-                if ($v -like '完了*') { $td = "<span class=""ok"">$td</span>" } elseif ($v -like 'エラー*') { $td = "<span class=""ng"">$td</span>" }
+            $x = ''
+            if ($moreCols -contains $c) { $x = ' x' }
+            if ($badgeCols -contains $c) {
+                if ($v) { [void]$sb.Append("<td class=""bc$x"">" + (Get-BadgeHtml $c $v) + '</td>') }
+                else { [void]$sb.Append("<td class=""bc$x""></td>") }
+                continue
             }
             if ($c -eq '件名' -and $href -and $v) { $td = "<a href=""$href"">$td</a>" }
-            if ($first) { [void]$sb.Append("<td class=""k"">$td</td>"); $first = $false } else { [void]$sb.Append("<td>$td</td>") }
+            $cc = [string]$colClass[$c]
+            [void]$sb.Append("<td class=""$cc$x""><div class=""c"">$td</div></td>")
         }
         [void]$sb.Append('</tr>')
     }
-    [void]$sb.Append('</table></body></html>')
+    [void]$sb.Append('</tbody></table>')
+    [void]$sb.Append('<div id="none">当てはまる行がありません。「絞り込みをやめる」を押すと、全部の行に戻ります。</div>')
+    if ($jsHash) { [void]$sb.Append("`n<script>" + $js + "</script>`n") }
+    [void]$sb.Append('</body></html>')
     [System.IO.File]::WriteAllText($HtmlPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
 }
 
@@ -1854,6 +2148,18 @@ function Test-MatchAny {
     return $false
 }
 
+# 画像・飾りのファイルへのリンクか（メールの中のアイコンや、開封を調べるための画像など。請求書を受け取るリンクではない）
+$AssetLinkExt = @('png', 'gif', 'jpg', 'jpeg', 'bmp', 'svg', 'webp', 'ico', 'css', 'js')
+if ($null -ne $Flow.IgnoreLinkExtensions) { $AssetLinkExt = @($Flow.IgnoreLinkExtensions | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimStart('.').ToLower() }) }
+function Test-AssetUrl {
+    param([string]$Url)
+    if ([string]::IsNullOrEmpty($Url) -or $AssetLinkExt.Count -eq 0) { return $false }
+    $u = ($Url -split '[?#]')[0]
+    $m = [regex]::Match($u, '\.([A-Za-z0-9]{2,5})$')
+    if (-not $m.Success) { return $false }
+    return ($AssetLinkExt -contains ([string]$m.Groups[1].Value).ToLower())
+}
+
 # 本文のリンクのうち、請求書を受け取るためのものらしいリンク
 function Get-InvoiceLinks {
     param([string]$Body, [string]$HtmlBody)
@@ -1862,6 +2168,7 @@ function Get-InvoiceLinks {
         foreach ($m in [regex]::Matches($Body, 'https?://[^\s"''<>()（）「」、。]+')) {
             $url = $m.Value.TrimEnd('.', ',', ')', '>')
             if (Test-MatchAny $url $Flow.IgnoreUrlPatterns) { continue }
+            if (Test-AssetUrl $url) { continue }
             $start = [Math]::Max(0, $m.Index - [int]$Flow.LinkContextChars)
             $len   = [Math]::Min($Body.Length - $start, $m.Length + 2 * [int]$Flow.LinkContextChars)
             $ctx   = $Body.Substring($start, $len)
@@ -1876,6 +2183,7 @@ function Get-InvoiceLinks {
             $text = ($m.Groups[2].Value -replace '<[^>]+>', '')
             if ($url -notmatch '^https?://') { continue }
             if (Test-MatchAny $url $Flow.IgnoreUrlPatterns) { continue }
+            if (Test-AssetUrl $url) { continue }
             if ((Test-MatchAny $url $Flow.LinkPatterns) -or (Test-ContainsAny $text $Flow.LinkContextKeywords) -or (Test-ContainsAny $text $Flow.Keyword2)) {
                 if (-not $found.Contains($url)) { $found.Add($url) }
             }
@@ -2119,9 +2427,38 @@ function Resolve-VendorName {
 # ---------------------------------------------------------------------------
 # 添付の判定・読み取り結果の記録・リンクの判定
 # ---------------------------------------------------------------------------
-# 文字認識した結果は、ファイルの中身ごとに記録して、次からは読み直さない（system\ocr_cache）
-$CacheDir = Join-Path $ScriptDir 'ocr_cache'
-if (-not (Test-Path -LiteralPath $CacheDir)) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
+# 文字認識した結果は、ファイルの中身ごとに記録して、次からは読み直さない
+#   置き場所：このパソコンの決まった場所（%LOCALAPPDATA%\請求メール処理\ocr_cache）。ツールを別のフォルダに展開し直しても、読み直さずにすむ
+#   config.json の "Cache": { "Folder": "..." } で変えられる。作れないときは、これまでどおり system\ocr_cache
+$CacheDirOld = Join-Path $ScriptDir 'ocr_cache'
+$CacheDir = ''
+try {
+    $cacheSet = ''
+    if ($null -ne $Config.Cache -and $Config.Cache.Folder) { $cacheSet = [string]$Config.Cache.Folder }
+    if ($cacheSet) {
+        $cacheSet = [Environment]::ExpandEnvironmentVariables($cacheSet)
+        if (-not [IO.Path]::IsPathRooted($cacheSet)) { $cacheSet = Join-Path $ScriptDir $cacheSet }
+        $CacheDir = $cacheSet
+    } else {
+        $cacheBase = [Environment]::GetFolderPath('LocalApplicationData')
+        if ($cacheBase) { $CacheDir = Join-Path (Join-Path $cacheBase '請求メール処理') 'ocr_cache' }
+    }
+    if ($CacheDir -and -not (Test-Path -LiteralPath $CacheDir)) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
+} catch { $CacheDir = '' }
+if (-not $CacheDir -or -not (Test-Path -LiteralPath $CacheDir)) {
+    $CacheDir = $CacheDirOld
+    if (-not (Test-Path -LiteralPath $CacheDir)) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
+}
+# 前の置き場所（system\ocr_cache）に記録が残っていれば、新しい置き場所へ写す（まだないものだけ。元は消さない）
+$script:CacheMoved = 0
+if ($CacheDir -ne $CacheDirOld -and (Test-Path -LiteralPath $CacheDirOld -PathType Container)) {
+    try {
+        foreach ($cfOld in (Get-ChildItem -LiteralPath $CacheDirOld -File -Filter '*.txt' -ErrorAction SilentlyContinue)) {
+            $cfNew = Join-Path $CacheDir $cfOld.Name
+            if (-not (Test-Path -LiteralPath $cfNew)) { Copy-Item -LiteralPath $cfOld.FullName -Destination $cfNew -ErrorAction SilentlyContinue; $script:CacheMoved++ }
+        }
+    } catch { }
+}
 $script:OcrCount   = 0
 $script:OcrMissing = $false
 function Get-AttachmentText {
@@ -2661,7 +2998,7 @@ function Repair-ProjectCompany {
 function Test-ResentPair {
     param($Fa, $Fb, $RowA, $RowB, [int]$CountA, [int]$CountB)
     $fbMark = [bool](Test-ResendMark ([string]$Fb.OrgName))
-    if (-not $RowB.ResendMark -and -not $fbMark) { return $false }
+    if (-not $RowB.ResendMark -and -not $fbMark) { return [bool](Test-ReissuePair $Fa $Fb $RowA $RowB) }
     $ka = Get-ResendKey ([string]$Fa.OrgName) $true
     $kb = Get-ResendKey ([string]$Fb.OrgName) $true
     if ($ka -and $ka -eq $kb) {
@@ -2682,7 +3019,7 @@ function Find-NewerVersion {
     $ta = Get-RowTime $Row
     $filesA = @($Row.Files)
     if ($ta -eq [datetime]::MinValue -or $filesA.Count -eq 0) { return '' }
-    foreach ($b in @($Candidates)) {
+    foreach ($b in $Candidates) {
         if ($b.判定 -ne '処理する' -or [string]$b.EntryID -eq [string]$Row.EntryID) { continue }
         $tb = Get-RowTime $b
         if ($tb -le $ta -or ($tb - $ta).TotalDays -gt $ResendDays) { continue }
@@ -2773,9 +3110,9 @@ function Resolve-ResentMails {
                 Get-ResentFiles $b $bTodo
                 $filesB = @($script:ResentCache[[string]$b.EntryID])
                 if ($filesB.Count -eq 0) { continue }
-                # 新しいほうに「再送」「訂正」などの言葉がなければ、調べない
+                # 新しいほうに「再送」「訂正」などの言葉がなければ、数日のうちに届いたものだけ調べる（言葉なしの出し直し）
                 $nameMark = (@($filesB | Where-Object { Test-ResendMark ([string]$_.OrgName) }).Count -gt 0)
-                if (-not $b.ResendMark -and -not $nameMark) { continue }
+                if (-not $b.ResendMark -and -not $nameMark -and ($ReissueDays -le 0 -or ($tb - $ta).TotalDays -gt $ReissueDays)) { continue }
                 Get-ResentFiles $a $aTodo
                 $filesA = @($script:ResentCache[[string]$a.EntryID])
                 if ($filesA.Count -eq 0) { continue }
@@ -2893,6 +3230,8 @@ if (-not (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue)) {
     Start-Sleep -Seconds 15
 }
 Write-Host "請求メール処理（添付判定版） 版: $ToolVersion"
+Write-Host "文字認識の記録の置き場所: $CacheDir"
+if ($script:CacheMoved -gt 0) { Write-Host "  （前の置き場所 system\ocr_cache にあった記録 $($script:CacheMoved) 件を、ここへ写しました）" }
 Write-Host 'Outlook に接続しています...（終わるまで Outlook を閉じないでください）'
 $outlook = New-Object -ComObject Outlook.Application
 $ns      = $outlook.GetNamespace('MAPI')
