@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-23'
+$ToolVersion = '2026-12-22-24'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1299,11 +1299,11 @@ $ContentNameChars = '[^\s:、。,()\[\]「」『』【】<>/\\|]'
 $ContentWorkWords = '新築|改修|改装|改築|増築|増改築|解体|内装|外装|外構|リフォーム|リノベーション|修繕|補修|設備|電気|塗装|防水|建築|土木|造成|舗装|給排水|空調|追加|雑|その他|工事|作業|一式|代金|費用|御請求書|ご請求書|請求書|御請求|ご請求|請求|の件|について'
 $BigCities = '札幌|仙台|さいたま|千葉|横浜|川崎|相模原|新潟|静岡|浜松|名古屋|京都|大阪|堺|神戸|岡山|広島|北九州|福岡|熊本'
 # 頭に付く「(仮称)」「令和8年度」「10月分」「請求書」や、住所（○○県○○市、○○市○○区）は、内容の名前から除く
-$ContentLead  = '^(?:\(仮称?\)|仮称|(?:令和|平成|R)\d{1,2}年度?|20\d\d年度?|\d{1,2}月(?:分|度|末締め?|末〆|締め?|〆)?|御請求書|ご請求書|請求書|御請求|ご請求|(?:' + $Prefectures + ')(?:[^市区町村]{1,5}[市町村])?|(?:' + $BigCities + ')市[^市区]{1,4}区|[:\-_・~「『【\[])'
+$ContentLead  = '^(?:\((?:仮称?|仮|正式名称?|正式|略称|通称)\)|仮称|(?:令和|平成|R)\d{1,2}年度?|20\d\d年度?|\d{1,2}月(?:分|度|末締め?|末〆|締め?|〆)?|御請求書|ご請求書|請求書|御請求|ご請求|(?:' + $Prefectures + ')(?:[^市区町村]{1,5}[市町村])?|(?:' + $BigCities + ')市[^市区]{1,4}区|[:\-_・~「『【\[])'
 $ContentTrail = '(?:' + $ContentWorkWords + '|\d{1,2}月(?:分|度)?|(?:令和|平成|R)?\d{1,4}年度?|第?\d+[回期次]|分|[:\-_・~」』】\]]|\([^()]{0,10}\))$'
 
 # 内容として使わない言葉：用紙の見出し（見出しの隣の見出しを拾ったもの）、それだけでは何のことか分からない言葉
-$ContentNotName = '(?:金額|番号|会社名|社名|期限|期日|場所|住所|電話|振込先|口座|合計|小計|消費税|税込|税抜|備考|摘要|数量|単価|品名|内訳|明細|担当者?|発行日|請求日|日付|支払|納期|工期|氏名|名称|TEL|FAX)$|^(?:工場|倉庫|事務所|店舗|住宅|本社|支店|現場|建物|先行|差額|追加|訂正|再送|出来高|常用|契約分?|契約外|雑|その他|一式|工事|作業)+$'
+$ContentNotName = '(?:金額|番号|会社名|社名|期限|期日|場所|住所|電話|振込先|口座|合計|小計|消費税|税込|税抜|備考|摘要|数量|単価|品名|内訳|明細|担当者?|発行日|請求日|日付|支払|納期|工期|氏名|名称|TEL|FAX)$|^(?:工場|倉庫|事務所|店舗|住宅|本社|支店|現場|建物|先行|事後|事前|差額|追加|訂正|再送|出来高|常用|契約分?|契約外|雑|その他|一式|工事|作業)+$'
 # 内容として使えるか（数字や日付だけ、会社名、宛名、「請求書」だけ、は使わない）
 function Test-ContentOk {
     param([string]$Value)
@@ -1317,6 +1317,7 @@ function Test-ContentOk {
     if ($Value -match '^[\d\W円OoＯ〇lI]+$') { return $false }   # 金額の読み違い（「330′OOO円」など）
     if ($Value -match $ContentNotName) { return $false }           # 用紙の見出し（「金額」「登録番号」など）や、それだけでは分からない言葉
     if ($Value -match '^[ンーっゃゅょッャュョァィゥェォ]') { return $false }
+    if ($Value -match '^[\(\[][^\(\)\[\]]*[\)\]]$') { return $false }      # 「(正式名)」のように、かっこ書きだけのもの
     return $true
 }
 
@@ -1547,6 +1548,90 @@ function Get-SaveName {
         $parts += $FileNameMonth.Replace('{M}', [string]$md.Month).Replace('{MM}', $md.ToString('MM')).Replace('{yyyy}', $md.ToString('yyyy'))
     }
     return (Get-SafeFileName (($parts -join $NameSep) + [IO.Path]::GetExtension((Get-SafeFileName $FileName))))
+}
+
+# --- 1通のメールの中で、格納するファイル名が同じになる添付を、元のファイル名の言葉で区別する ---
+#   例：元のファイル名が「〇〇民泊 置床工事 ご請求書.pdf」「〇〇民泊 内装工事 ご請求書.pdf」のとき
+#       「会社　〇〇民泊　置床工事.pdf」「会社　〇〇民泊　内装工事.pdf」にする（何もしないと、同じ名前に「_2」が付くだけになる）
+$DistinctNames = $true
+if ($null -ne $Config.FileName -and $null -ne $Config.FileName.DistinctNames) { $DistinctNames = [bool]$Config.FileName.DistinctNames }
+$NameWordTrail = '(?:の)?(?:御|ご)?請求(?:書|分)?$'
+# 元のファイル名を、言葉に分ける（タブ区切りで返す）。「請求書」や、数字だけのもの（スキャンの連番など）は除く
+function Get-NameWords {
+    param([string]$FileName)
+    if ([string]::IsNullOrEmpty($FileName)) { return '' }
+    $t = [string]$FileName
+    $t = $t -replace '\.[A-Za-z0-9]{1,5}$', ''
+    $t = $t.Normalize([Text.NormalizationForm]::FormKC)
+    $words = @()
+    foreach ($w in @($t -split '[\s_\-\(\)\[\]【】「」『』<>・,、。:;/\\|]+')) {
+        $v = [string]$w
+        $v = $v -replace '^(?:御|ご)?請求書?', ''
+        $v = $v -replace $NameWordTrail, ''
+        if ($v.Length -lt 2) { continue }
+        if ($v -match '^[\d\W]+$') { continue }
+        if ($words -notcontains $v) { $words += $v }
+    }
+    return ($words -join "`t")
+}
+function Set-DistinctNames {
+    param($Row)
+    if (-not $DistinctNames) { return }
+    $files = @($Row.Files)
+    if ($files.Count -lt 2) { return }
+    $oldJoined = (@($files | ForEach-Object { [string]$_.Name }) -join ' / ')
+    $changed = $false
+    foreach ($g in @($files | Group-Object { ([string]$_.Name).ToLower() })) {
+        if ($g.Count -lt 2) { continue }
+        $members = @($g.Group)
+        # それぞれの元のファイル名の言葉と、その言葉が出てくる添付の数
+        $lists = @{}
+        $countOf = @{}
+        for ($i = 0; $i -lt $members.Count; $i++) {
+            $ws = @(([string](Get-NameWords ([string]$members[$i].OrgName))) -split "`t" | Where-Object { $_ })
+            $lists[$i] = ($ws -join "`t")
+            foreach ($w in $ws) { if ($countOf.ContainsKey($w)) { $countOf[$w] = [int]$countOf[$w] + 1 } else { $countOf[$w] = 1 } }
+        }
+        $used = @{}
+        for ($i = 0; $i -lt $members.Count; $i++) {
+            $f = $members[$i]
+            $comp = ConvertTo-MatchText (Get-CompanyShort ([string]$f.Company))
+            $cont = ConvertTo-MatchText ([string]$f.Content)
+            $keep = @()
+            foreach ($w0 in @(([string]$lists[$i]) -split "`t" | Where-Object { $_ })) {
+                $w = [string]$w0
+                if ([int]$countOf[$w] -ge $members.Count) { continue }     # どの添付にもある言葉は、区別にならない
+                $wm = ConvertTo-MatchText $w
+                if (-not $wm) { continue }
+                if ($comp -and ($comp.Contains($wm) -or $wm.Contains($comp))) { continue }   # 会社名は、もう名前に入っている
+                if ($cont -and $cont.Contains($wm)) { continue }                              # 内容（〇〇様邸 など）も、もう入っている
+                if ($cont -and $wm.Contains($cont)) {
+                    # 「〇〇様邸置床工事」のように、内容とつながっているときは、内容より後ろだけを使う
+                    $wm = ($wm.Replace($cont, '')) -replace $NameWordTrail, ''
+                    if ($wm.Length -lt 2) { continue }
+                    $w = $wm
+                }
+                $keep += $w
+            }
+            if ($keep.Count -eq 0) { continue }
+            $tag = ($keep -join '')
+            if ($tag.Length -gt $ContentMaxLen) { $tag = $tag.Substring(0, $ContentMaxLen) }
+            if ($used.ContainsKey($tag)) { continue }
+            $used[$tag] = $true
+            $old = [string]$f.Name
+            $ext = ''
+            $mx = [regex]::Match($old, '\.[A-Za-z0-9]{1,5}$')
+            if ($mx.Success) { $ext = [string]$mx.Value }
+            $nameBase = $old.Substring(0, $old.Length - $ext.Length)
+            $f.Name = Get-SafeFileName ($nameBase + $NameSep + $tag + $ext)
+            $changed = $true
+        }
+    }
+    if (-not $changed) { return }
+    $newJoined = (@($files | ForEach-Object { [string]$_.Name }) -join ' / ')
+    $txt = [string]$Row.格納するファイル名
+    if ($txt.StartsWith($oldJoined, [StringComparison]::Ordinal)) { $txt = $newJoined + $txt.Substring($oldJoined.Length) } else { $txt = $newJoined }
+    $Row.格納するファイル名 = $txt + '（同じ名前になる添付は、元のファイル名の言葉を足して区別しています）'
 }
 
 function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEncode([string]$s) }
@@ -3246,6 +3331,7 @@ if ($Check) {
         else { $fatal = "途中で止まりました: $($_.Exception.Message)" }
     }
 
+    foreach ($dr in @($rows)) { if ($dr.判定 -eq '処理する') { try { Set-DistinctNames $dr } catch { } } }
     $order  = @{ '対象外' = 0; 'エラー' = 1; '手作業で確認' = 2; '要確認（リンク）' = 3; '要確認' = 4; 'スキップ' = 5; '処理する' = 6 }
     $sorted = @($rows | Sort-Object @{ Expression = { $order[[string]$_.判定] } }, @{ Expression = { $_.受信日時 }; Descending = $true })
     $htmlPath = Join-Path $logDir ("答え合わせ_$stamp.html")
@@ -3797,6 +3883,8 @@ else {
     # --- 再送・訂正版への差し替え（メール全体を見て） ---
     $resentCount = 0
     if (-not $fatal) { try { $resentCount = [int](Resolve-ResentMails $rows) } catch { $resentCount = 0 } }
+    # --- 同じ名前になる添付を、元のファイル名の言葉で区別する ---
+    foreach ($dr in @($rows)) { if ($dr.判定 -eq '処理する') { try { Set-DistinctNames $dr } catch { } } }
     # --- 予定の一覧 ---
     $htmlPath = Join-Path $logDir ("請求メール処理_$stamp.html")
     $csvPath  = Join-Path $logDir ("請求メール処理_$stamp.csv")
@@ -3849,7 +3937,9 @@ else {
     }
     else {
         Write-Host ''
-        Write-Host "「処理する」の $($todo.Count) 件について、メールのコピー・添付の格納・分類項目の設定を行います。" -ForegroundColor Cyan
+        $runNote = 'メールのコピー・添付の格納を行います（分類項目やフラグは付けません）。'
+        if ($addMark -and $markCategory) { $runNote = 'メールのコピー・添付の格納・分類項目の設定を行います。' }
+        Write-Host ("「処理する」の $($todo.Count) 件について、" + $runNote) -ForegroundColor Cyan
         $answer = Read-Host '実行する場合は yes と入力して Enter（それ以外は何もせず終了）'
         if ($answer -eq 'yes') {
             $runStart = Get-Date

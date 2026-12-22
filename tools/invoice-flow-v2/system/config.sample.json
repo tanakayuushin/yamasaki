@@ -168,6 +168,7 @@
     "Separator": "\u3000",
     "UnknownContent": "請求書",
     "MaxContentLength": 20,
+    "DistinctNames": true,
     "ContentLabels": ["工事名称", "工事件名", "工事名", "現場名称", "現場名", "物件名称", "物件名", "案件名", "件名"],
     "KnownContents": ["マクドナルド"]
   },
