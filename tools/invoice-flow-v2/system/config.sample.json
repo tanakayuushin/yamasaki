@@ -31,6 +31,8 @@
     "NoticeCopyMailOnly": true,
     "UnreadableBySubject": true,
     "UnreadableMaxChars": 600,
+    "LinkSubjectWords": ["請求", "帳票"],
+    "LinkSubjectExcludeWords": ["仮登録", "初期登録", "本登録", "登録完了", "会員登録", "ログイン方法", "ご利用時", "事前のご案内", "ご注文", "注文書", "見積", "契約", "審査", "キャンペーン", "セミナー", "メンテナンス", "パスワード", "アンケート"],
     "IgnoreLinkExtensions": ["png", "gif", "jpg", "jpeg", "bmp", "svg", "webp", "ico", "css", "js"],
     "Keyword1": [
       "請求"

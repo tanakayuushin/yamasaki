@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-33'
+$ToolVersion = '2026-12-22-34'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -964,6 +964,22 @@ $UnreadableBySubject = $true
 if ($null -ne $Flow.UnreadableBySubject) { $UnreadableBySubject = [bool]$Flow.UnreadableBySubject }
 $UnreadableMaxChars = 600       # これより多く読み取れている添付は「読み取れない」とはみなさない（請求書でない書類のおそれ）
 if ($null -ne $Flow.UnreadableMaxChars) { $UnreadableMaxChars = [int]$Flow.UnreadableMaxChars }
+# リンクのメールのうち、「ほぼ請求書のリンク」と言えるか（照合の優先度を「高」にする）。当てはまれば、決め手の言葉を返す
+#   件名に「請求」「帳票」があり（請求書・ご請求額・請求情報・Web帳票サービス など）、
+#   登録・ログインの案内、注文の確認、契約、広告などの言葉がないもの
+$LinkSubjectWords = @('請求', '帳票')
+if ($null -ne $Flow.LinkSubjectWords) { $LinkSubjectWords = @($Flow.LinkSubjectWords | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+$LinkSubjectExcludeWords = @('仮登録', '初期登録', '本登録', '登録完了', '会員登録', 'ログイン方法', 'ご利用時', '事前のご案内', 'ご注文', '注文書', '見積', '契約', '審査', 'キャンペーン', 'セミナー', 'メンテナンス', 'パスワード', 'アンケート')
+if ($null -ne $Flow.LinkSubjectExcludeWords) { $LinkSubjectExcludeWords = @($Flow.LinkSubjectExcludeWords | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+function Get-LinkSubjectWord {
+    param([string]$Subject)
+    if ([string]::IsNullOrEmpty($Subject)) { return '' }
+    $t = ConvertTo-MatchText $Subject
+    if (-not $t) { return '' }
+    foreach ($w in $LinkSubjectExcludeWords) { $ww = ConvertTo-MatchText ([string]$w); if ($ww -and $t.IndexOf($ww, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return '' } }
+    foreach ($w in $LinkSubjectWords) { $ww = ConvertTo-MatchText ([string]$w); if ($ww -and $t.IndexOf($ww, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return [string]$w } }
+    return ''
+}
 # 返信のメール（件名の頭が RE:）か。上の2つの決まりは、返信のメールには使わない（やりとりの途中のメールを拾わないため）
 function Test-ReplySubject {
     param([string]$Subject)
@@ -4241,6 +4257,7 @@ else {
                 elseif ($row.BySubject) { $row.優先度 = '中（件名で請求書と判断。添付の文字は読み取れていません）' }
                 else { $row.優先度 = '高（請求書と判断）' }
             }
+            elseif ($row.判定 -eq '要確認（リンク）' -and (Get-LinkSubjectWord ([string]$row.件名))) { $row.優先度 = '高（請求書のリンクと判断：件名に「' + (Get-LinkSubjectWord ([string]$row.件名)) + '」）' }
             elseif ($row.判定 -eq '要確認（リンク）' -and $row.LinkWeak) { $row.優先度 = '低（リンクが請求書用かは不明）' }
             elseif ($row.判定 -eq '要確認' -and ([string]$row.理由).StartsWith('ファイル名は「')) { $row.優先度 = '低（ファイル名が、ほかの書類）' }
             elseif ($row.判定 -eq '要確認' -and ([string]$row.理由).StartsWith('件名が「')) { $row.優先度 = '低（注文書のやりとりで、ファイル名が番号だけ）' }
@@ -4321,7 +4338,7 @@ else {
                 "人はまだ処理していないが、請求書と思われるメールは $($hotRows.Count) 件（いちばん上の赤い表）。" +
                 "逆に、人は処理したが、ツールは自動では処理しないメールは $($gapRows.Count) 件（黄色の表。はじいた $gapOut 件／要確認 $gapChk 件／手作業で確認 $gapMan 件）、リンクの入口どまりは $($gapLinkRows.Count) 件（青い表）。"
         if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('人の処理', '照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル', '見出し' | Where-Object { $UseTitle -or $_ -ne '見出し' }) $hotRows "人はまだ処理していないが、請求書と思われるメール：$($hotRows.Count) 件（フラグが「なし」＝まだ手つかず。「完了」＝完了になっているが、控えが見当たらない）" @('受信日時', '差出人', '件名', '添付ファイル', 'フラグ', '分類項目', '請求日', '理由') $topBoxes
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('人の処理', '照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル', '見出し' | Where-Object { $UseTitle -or $_ -ne '見出し' }) $hotRows "人はまだ処理していないが、請求書と思われるメール：$($hotRows.Count) 件（フラグが「なし」＝まだ手つかず。「完了」＝完了になっているが、控えが見当たらない。判定が「要確認（リンク）」のものは、リンクから受け取る請求書です）" @('判定', '受信日時', '差出人', '件名', '添付ファイル', 'フラグ', '分類項目', '請求日', '理由') $topBoxes
 
         Write-Host ''
         Write-Host '================ 照合 ================'
@@ -4389,6 +4406,8 @@ else {
             Write-Host '---- 人はまだ処理していないが、請求書と思われるメール : 0 件 ----'
         } else {
             Write-Host "---- 人はまだ処理していないが、請求書と思われるメール : $($hotRows.Count) 件（一覧のいちばん上の赤い表） ----" -ForegroundColor Red
+            $hotLink = @($hotRows | Where-Object { [string]$_.判定 -eq '要確認（リンク）' }).Count
+            if ($hotLink -gt 0) { Write-Host ("  うち、添付の請求書 : {0} 件／リンクで受け取る請求書 : {1} 件" -f ($hotRows.Count - $hotLink), $hotLink) }
             foreach ($fg in ($hotRows | Group-Object フラグ | Sort-Object Name -Descending)) {
                 $fgNote = ''
                 if ($fg.Name -eq 'なし') { $fgNote = '（まだ手つかず）' } elseif ($fg.Name -eq '完了') { $fgNote = '（完了になっているが、控えが見当たらない）' }
@@ -4399,7 +4418,13 @@ else {
                     $hf = [string]$hr.添付ファイル
                     if ($hf.Length -gt 50) { $hf = $hf.Substring(0, 50) + '…' }
                     Write-Host ("    ・{0} {1}「{2}」" -f [string]$hr.受信日時, [string]$hr.差出人, $hj)
-                    Write-Host ("        添付 : {0}" -f $hf)
+                    if ([string]$hr.判定 -eq '要確認（リンク）') {
+                        $hl = ''
+                        if ([string]$hr.理由 -match 'リンク先：([^）]*)') { $hl = [string]$Matches[1] }
+                        Write-Host ("        リンクで受け取る請求書（リンク先 : {0}）" -f $hl)
+                    } else {
+                        Write-Host ("        添付 : {0}" -f $hf)
+                    }
                 }
             }
         }
