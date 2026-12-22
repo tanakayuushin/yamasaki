@@ -176,6 +176,7 @@
     "KnownContents": ["マクドナルド"]
   },
   "Check": {
+    "DoneCategories": [],
     "Folder": "受信トレイ\\請求書",
     "MonthsBack": 6
   },

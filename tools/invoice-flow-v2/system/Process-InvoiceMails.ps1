@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-28'
+$ToolVersion = '2026-12-22-29'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1714,9 +1714,68 @@ function Get-NoCell {
 }
 
 # 一覧の絞り込みに使う値（列ごと）
+# --- 人がもう処理したメールかどうか（一覧の「人の処理」の列。表示のためだけで、判定には使わない） ---
+#   済み：人の控えのフォルダ（Check.Folder）に同じメールがある／元のメールに、人が付ける分類項目（Check.DoneCategories）がある
+#   まだ：どちらでもない
+$HumanDoneCategories = @()
+try { if ($Config.Check -and ($Config.Check.PSObject.Properties.Name -contains 'DoneCategories')) { $HumanDoneCategories = @($Config.Check.DoneCategories | Where-Object { $_ } | ForEach-Object { [string]$_ }) } } catch { $HumanDoneCategories = @() }
+function Get-HumanState {
+    param($Row, $Human, [bool]$Known)
+    $mid = [string]$Row.MessageId
+    if ($Human -and $mid -and $Human.ContainsKey($mid)) {
+        $fd = [string]$Human[$mid].Folder
+        if ($fd) { return "済み（控え「$fd」）" }
+        return '済み（控え）'
+    }
+    if ($HumanDoneCategories.Count -gt 0) {
+        foreach ($c in @(([string]$Row.分類項目) -split '\s*[,;、]\s*' | Where-Object { $_ })) {
+            if ($HumanDoneCategories -contains [string]$c) { return "済み（分類項目「$c」）" }
+        }
+    }
+    if ($Known -or $HumanDoneCategories.Count -gt 0) { return 'まだ' }
+    return ''
+}
+# 画面に出す、人の処理の件数（「人が処理済み 75 件／人はまだ 61 件」）
+function Get-HumanCountText {
+    param($Rows)
+    $d = 0; $y = 0
+    foreach ($r in $Rows) { $v = [string]$r.人の処理; if ($v.StartsWith('済み')) { $d++ } elseif ($v.StartsWith('まだ')) { $y++ } }
+    if (($d + $y) -eq 0) { return '' }
+    return "人が処理済み $d 件／人はまだ $y 件"
+}
+# 人の控えのフォルダを読む（読むだけ）。識別番号（Message-ID）→ 内容
+function Read-HumanCopies {
+    param($Ns, [string]$Mailbox, [datetime]$Since, [bool]$Must)
+    $res = @{}
+    $path = ''
+    try { $path = [string]$Config.Check.Folder } catch { $path = '' }
+    if (-not $path) { if ($Must) { throw '人が処理したメールのフォルダが、設定にありません（config.json の Check の Folder）。' }; return $null }
+    $root = Get-OutlookFolderByPath $Ns $Mailbox $path $false
+    if (-not $root) { if ($Must) { throw "人が処理したメールのフォルダが見つかりません: $path" }; return $null }
+    $flt = "[ReceivedTime] >= '" + $Since.ToString('g') + "'"
+    foreach ($folder in (Get-AllFolders $root $true)) {
+        try { $its = $folder.Items.Restrict($flt) } catch { $its = $folder.Items }
+        foreach ($ci in $its) {
+            try {
+                if ($ci.Class -ne 43) { continue }
+                $rt = [datetime]$ci.ReceivedTime
+                if ($rt -lt $Since) { continue }
+                $mid = Get-MessageId $ci
+                if (-not $res.ContainsKey($mid)) {
+                    $res[$mid] = [pscustomobject]@{ Folder = [string]$folder.Name; Subject = [string]$ci.Subject; Sender = [string]$ci.SenderName; Received = $rt; Categories = [string]$ci.Categories; Found = $false; SenderAdr = '' }
+                    try { $res[$mid].SenderAdr = ([string](Get-SenderSmtp $ci)).ToLower().Trim() } catch { }
+                }
+            }
+            finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
+        }
+    }
+    return $res
+}
+
 function Get-FilterValue {
     param($Row, [string]$Col)
     $v = [string]$Row.$Col
+    if ($Col -eq '人の処理') { if ($v.StartsWith('済み')) { return '済み' } elseif ($v) { return $v } else { return '（なし）' } }
     if ($Col -eq '照合') { $v = $v -replace '（件名か受信日時が控えと違う）', '' }
     elseif ($Col -eq '優先度' -and $v) { $v = $v.Substring(0, 1) }
     if (-not $v) { $v = '（なし）' }
@@ -1736,6 +1795,7 @@ function Get-ValueKind {
         if ($v -like 'スキップ*') { return 'skip' }
         return 'out'
     }
+    if ($Col -eq '人の処理') { if ($v.StartsWith('済み')) { return 'hdone' } else { return 'hyet' } }
     if ($Col -eq '採点') { if ($v.StartsWith('○')) { return 'do' } else { return 'err' } }
     if ($Col -eq '優先度') { if ($v.StartsWith('高')) { return 'hot' } elseif ($v.StartsWith('中')) { return 'chk' } else { return 'out' } }
     if ($Col -eq '結果') { if ($v -like '完了*') { return 'do' } elseif ($v -like 'エラー*') { return 'err' } else { return '' } }
@@ -1777,7 +1837,7 @@ function Get-ValueHint {
         if ($v -eq '要確認') { return '請求書かどうか、人が見て判断します' }
         if ($v -eq '手作業で確認') { return '中を確認できません（パスワード付きZIPなど）' }
         if ($v -eq 'エラー') { return '確認中にエラーが出ました' }
-        if ($v -eq '処理済み') { return '前に処理したメールです（何もしません）' }
+        if ($v -eq '処理済み') { return 'コピー先に、もうコピーがあるメールです（何もしません）' }
         if ($v -eq 'スキップ') { return '再送・訂正版があるなどで、処理しません' }
         if ($v -eq '対象外') { return '請求書ではなさそうです' }
         return ''
@@ -1811,7 +1871,7 @@ function Get-BadgeHtml {
 function Write-Report {
     param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @(), $TopRows = @(), [string]$TopTitle = '', [string[]]$TopCols = @())
     $cols = @($Cols)
-    if ($cols.Count -eq 0) { $cols = @('判定', '理由', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果') }
+    if ($cols.Count -eq 0) { $cols = @('人の処理', '判定', '理由', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果') }
     # メールを開くための番号（メールの行に、上から順に付ける）
     $noMap = @{}
     $idLines = New-Object System.Collections.Generic.List[string]
@@ -1840,7 +1900,7 @@ function Write-Report {
         if ($any) { $shown += $c }
     }
     if ($shown.Count -eq 0) { $shown = $cols }
-    $headCols = @('照合', '採点', '優先度', '判定', '結果')
+    $headCols = @('人の処理', '照合', '採点', '優先度', '判定', '結果')
     $mailCols = @('受信日時', '差出人', '件名')
     $moreCols = @('分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '格納先', '見出し')   # はじめは隠しておく列（「くわしい列」）
     $disp = @()
@@ -1849,7 +1909,7 @@ function Write-Report {
     foreach ($c in $shown) { if ($disp -notcontains $c -and $moreCols -notcontains $c) { $disp += $c } }
     $hasMore = $false
     foreach ($c in $shown) { if ($disp -notcontains $c) { $disp += $c; $hasMore = $true } }
-    $badgeCols = @('照合', '採点', '優先度', '判定', '結果')
+    $badgeCols = @('人の処理', '照合', '採点', '優先度', '判定', '結果')
     $colClass = @{ '受信日時' = 'dt'; '差出人' = 'from'; '件名' = 'subj'; '理由' = 'why'; '添付ファイル' = 'att'; '格納するファイル名' = 'att'; 'コピー先' = 'cp'; 'フォルダ' = 'nw'; 'フラグ' = 'nw' }
 
     # 画面の中の小さなプログラム（さがす・並べ替え・行を開く）。動かせない環境でも、一覧と絞り込みのボタンは使える
@@ -1956,7 +2016,7 @@ tr.r:hover td{background:#f6f8fb}
 tr.r.h{display:none}
 td.no{white-space:nowrap;text-align:right;color:#5d6473}
 td.dt,td.nw{white-space:nowrap}
-td.from{min-width:9em}td.subj{min-width:12em}td.why{min-width:13em}td.att{min-width:10em}td.cp{min-width:7em}
+td.from{min-width:7em}td.subj{min-width:10em}td.why{min-width:11em}td.att{min-width:9em}td.cp{min-width:7em}
 td.bc{white-space:nowrap}
 .js tr.r{cursor:pointer}
 .js tr.r:not(.open) td .c{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
@@ -1964,7 +2024,16 @@ td.bc{white-space:nowrap}
 .b.do{background:#dff3e3;color:#1c6b33}.b.chk{background:#fff0bf;color:#735300}.b.lnk{background:#e0ebff;color:#1a4fb0}
 .b.man{background:#ffe2cc;color:#9a4508}.b.err{background:#fddcda;color:#b3261e}.b.done{background:#e6e9ee;color:#4c5565}
 .b.skip{background:#eef0f3;color:#6a7282}.b.out{background:#f1f2f5;color:#7a808c;font-weight:400}.b.hot{background:#d43a34;color:#fff}
-td.bc small{display:block;margin-top:2px;font-size:12px;color:#5d6473;white-space:normal;min-width:9em}
+.b.hdone{background:#1f7a5c;color:#fff}.b.hdone:before{content:"✔ "}
+.b.hyet{background:#fff;color:#b45309;box-shadow:inset 0 0 0 2px #e0711b}.b.hyet:before{content:"● "}
+.hum{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 12px;padding:8px 14px;background:#fff;border:1px solid #dfe3e9;border-radius:8px}
+.hum>b{margin-right:4px}
+.hum .seg{display:inline-block;padding:5px 14px;border:1px solid #aab2c0;border-radius:6px;background:#f3f4f7;cursor:pointer;font-weight:700}
+.hum .seg small{font-weight:400;margin-left:4px}
+.hum .seg.hdone{border-color:#1f7a5c;color:#1f7a5c;background:#fff}.hum .seg.hyet{border-color:#e0711b;color:#b45309;background:#fff}
+.hum .hint{color:#5d6473;font-size:12px}
+td.bc .b.hdone+small{white-space:nowrap;min-width:0}
+td.bc small{display:block;margin-top:2px;font-size:12px;color:#5d6473;white-space:normal;min-width:7em}
 tr.k-do td:first-child{box-shadow:inset 4px 0 0 #2e9c4f}
 tr.k-chk td:first-child{box-shadow:inset 4px 0 0 #d9a400}
 tr.k-lnk td:first-child{box-shadow:inset 4px 0 0 #2f6fde}
@@ -1990,6 +2059,7 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
     # 使い方（たたんでおく）
     [void]$sb.Append('<details class="help"><summary>この画面の使い方（メールの開き方・絞り込み・さがす・並べ替え）</summary><ul>')
     [void]$sb.Append('<li>上の数のボタンを押すと、その行だけを表示します。「すべて」で元に戻ります。</li>')
+    [void]$sb.Append('<li>「人の処理」の列：人がもう処理したメールは「✔ 済み」、まだのメールは「● まだ」です（人の控えのフォルダに同じメールがあるかどうかで見ています）。</li>')
     [void]$sb.Append('<li>「さがす」に文字を入れると、その文字がある行だけを表示します（差出人・件名・ファイル名など）。</li>')
     [void]$sb.Append('<li>表の見出し（「受信日時」など）を押すと、その列で並べ替えます。もう一度押すと逆の順になります。</li>')
     [void]$sb.Append('<li>長い文は3行までで切っています。行を押すと、その行の全部が見えます。</li>')
@@ -2029,10 +2099,14 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
     #   いちばん大事な列（照合、なければ判定）は、数の大きなボタン。ほかの列は「ほかの条件」にたたむ
     $fGroups = @()
     $fi = 0
-    foreach ($fc in @('照合', '判定', '採点', '優先度', 'フラグ', '分類項目', '控えの分類項目')) {
+    $humShown = ($shown -contains '人の処理')
+    foreach ($fc in @('照合', '判定', '人の処理', '採点', '優先度', 'フラグ', '分類項目', '控えの分類項目')) {
         if ($cols -notcontains $fc) { continue }
+        if ($fc -eq '人の処理' -and -not $humShown) { continue }
         $vals = @($Rows | ForEach-Object { Get-FilterValue $_ $fc } | Group-Object | Sort-Object Count -Descending)
-        if ($vals.Count -lt 2 -or $vals.Count -gt 14) { continue }
+        if ($fc -eq '人の処理') { if ($vals.Count -lt 1) { continue } }
+        elseif ($vals.Count -lt 2 -or $vals.Count -gt 14) { continue }
+        if ($fc -eq '人の処理') { $vals = @($vals | Sort-Object @{ Expression = { if ([string]$_.Name -eq 'まだ') { 0 } elseif ([string]$_.Name -eq '済み') { 1 } else { 2 } } }) }
         if ($fc -eq '照合' -or $fc -eq '判定') { $vals = @($vals | Sort-Object @{ Expression = { Get-ValueRank $fc ([string]$_.Name) } }, @{ Expression = { $_.Count }; Descending = $true }) }
         $map = @{}
         $vi = 0
@@ -2045,14 +2119,33 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
     $inp = New-Object System.Text.StringBuilder
     $cards = New-Object System.Text.StringBuilder
     $pills = New-Object System.Text.StringBuilder
+    $hum = New-Object System.Text.StringBuilder
     $on = '{background:#1c2330;color:#fff;border-color:#1c2330}'
     $cardOn = '{background:#1c2330;border-color:#1c2330;color:#fff}'
     $gi = 0
     foreach ($fg in $fGroups) {
         $all = [string]$fg.Id + 'a'
-        $isMain = ($gi -eq 0)
-        $gi++
+        $isHum = ($fg.Col -eq '人の処理')
+        $isMain = ((-not $isHum) -and $gi -eq 0)
+        if (-not $isHum) { $gi++ }
         [void]$inp.Append('<input class="fr" type="radio" name="' + $fg.Id + '" id="' + $all + '" checked>')
+        if ($isHum) {
+            [void]$css.Append('#' + $all + ':checked~.hum label[for=' + $all + ']' + $on)
+            [void]$hum.Append('<b>人の処理</b><label class="seg" for="' + $all + '">すべて</label>')
+            foreach ($g in $fg.Vals) {
+                $id = [string]$fg.Id + 'v' + [string]$fg.Map[[string]$g.Name]
+                $gname = [string]$g.Name
+                $hk = Get-ValueKind '人の処理' $gname
+                $label = $gname
+                if ($gname -eq '済み') { $label = '✔ 人が処理済み' } elseif ($gname -eq 'まだ') { $label = '● 人はまだ' }
+                [void]$inp.Append('<input class="fr" type="radio" name="' + $fg.Id + '" id="' + $id + '">')
+                [void]$css.Append('#' + $id + ':checked~table.main tr.r:not(.' + $id + '){display:none}')
+                [void]$css.Append('#' + $id + ':checked~.hum label[for=' + $id + ']' + $on)
+                [void]$hum.Append('<label class="seg ' + $hk + '" for="' + $id + '">' + (ConvertTo-HtmlText $label) + '<small>' + [string]$g.Count + ' 件</small></label>')
+            }
+            [void]$hum.Append('<span class="hint">人の控えのフォルダに同じメールがあれば「済み」です。上の数のボタンと組み合わせて絞り込めます。</span>')
+            continue
+        }
         if ($isMain) {
             [void]$css.Append('#' + $all + ':checked~.cards label[for=' + $all + ']' + $cardOn)
             [void]$css.Append('#' + $all + ':checked~.cards label[for=' + $all + '] .s,#' + $all + ':checked~.cards label[for=' + $all + '] small{color:#d5dae3}')
@@ -2084,6 +2177,7 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
     [void]$sb.Append($inp.ToString())
     if ($hasMore) { [void]$sb.Append('<input class="cb" type="checkbox" id="morecols">') }
     if ($cards.Length -gt 0) { [void]$sb.Append('<div class="cards">' + $cards.ToString() + '</div>') }
+    if ($hum.Length -gt 0) { [void]$sb.Append('<div class="hum">' + $hum.ToString() + '</div>') }
     [void]$sb.Append('<div class="bar">')
     [void]$sb.Append('<span class="jsonly"><label for="q">さがす</label><input id="q" type="search" placeholder="差出人・件名・ファイル名など" autocomplete="off"></span>')
     [void]$sb.Append('<span class="jsonly">表示 <b id="cnt"></b> 件</span>')
@@ -2141,7 +2235,7 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
 function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
-        フォルダ = ''; 照合 = ''; 採点 = ''; 分類項目 = ''; フラグ = ''
+        フォルダ = ''; 照合 = ''; 採点 = ''; 分類項目 = ''; フラグ = ''; 人の処理 = ''
         EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''; ResendMark = $false; ResendSubject = $false; Replaces = @(); リンクURL = ''; 見出し = ''; 控えの分類項目 = ''; TitleState = ''
     }
 }
@@ -3716,11 +3810,13 @@ if ($Check) {
     $csvPath  = Join-Path $logDir ("答え合わせ_$stamp.csv")
     $cnt = @{}
     foreach ($k in $order.Keys) { $cnt[$k] = @($sorted | Where-Object { $_.判定 -eq $k }).Count }
-    $note = "人が処理済みのメール $($sorted.Count) 件を、このツールの判定に通した結果です（何も変更していません）。" +
+    foreach ($dr in $rows) { if ($dr.フォルダ) { $dr.人の処理 = "済み（控え「$($dr.フォルダ)」）" } else { $dr.人の処理 = '済み（控え）' } }
+    $note = "この一覧は、全部、人がもう処理したメールです（人の控えのフォルダにある $($sorted.Count) 件）。それを、このツールの判定に通した結果です（何も変更していません）。" +
+            '人がまだ処理していないメールは、この一覧には出ません（「照合.bat」か「請求メール処理.bat」の一覧で、「人の処理」が「まだ」のメールを見てください）。' +
             "処理する $($cnt['処理する'])／要確認 $($cnt['要確認'])／要確認（リンク） $($cnt['要確認（リンク）'])／手作業で確認 $($cnt['手作業で確認'])／スキップ $($cnt['スキップ'])／対象外 $($cnt['対象外'])。" +
             '「対象外」が、このツールでは取りこぼすメールです。'
     if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-    Write-Report $sorted $htmlPath $csvPath '答え合わせ：処理済みのメールを、このツールはどう判定するか' $note @('判定', '理由', 'フォルダ', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '添付ファイル', '見出し', '請求日', '格納するファイル名' | Where-Object { $UseTitle -or $_ -ne '見出し' })
+    Write-Report $sorted $htmlPath $csvPath '答え合わせ：処理済みのメールを、このツールはどう判定するか' $note @('人の処理', '判定', '理由', 'フォルダ', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '添付ファイル', '見出し', '請求日', '格納するファイル名' | Where-Object { $UseTitle -or $_ -ne '見出し' })
 
     Write-Host ''
     Write-Host '================ 答え合わせ ================'
@@ -3794,7 +3890,8 @@ else {
     $months = [int]$Olk.MonthsBack
     if ($Compare) { $months = [int]$Config.Compare.MonthsBack }
     if ($months -le 0) { $months = 1 }
-    $human = @{}                                                   # 照合用：人が処理したメール（識別番号 → 内容）
+    $human = @{}                                                   # 人が処理したメール（識別番号 → 内容）
+    $humanKnown = $false                                           # ふつうの実行で、人の控えのフォルダを読めたか
     $allRows = New-Object System.Collections.Generic.List[object]   # 照合用：ツールが判定した全メール
     $since  = (Get-Date).Date.AddMonths(0 - $months)
     $filter = "[ReceivedTime] >= '" + $since.ToString('g') + "'"
@@ -3822,27 +3919,16 @@ else {
             }
         }
 
-        # 照合：人が処理したメール（控えのフォルダ）を、識別番号（Message-ID）ごとに控える
+        # 人が処理したメール（控えのフォルダ）を、識別番号（Message-ID）ごとに控える（読むだけ）
+        #   照合：これと突き合わせる。ふつうの実行：一覧の「人の処理」の列に出すだけで、判定には使わない
         if ($Compare) {
-            $checkRoot = Get-OutlookFolderByPath $ns $mailbox ([string]$Config.Check.Folder) $false
-            if (-not $checkRoot) { throw "人が処理したメールのフォルダが見つかりません: $($Config.Check.Folder)" }
-            foreach ($folder in (Get-AllFolders $checkRoot $true)) {
-                try { $its = $folder.Items.Restrict($filter) } catch { $its = $folder.Items }
-                foreach ($ci in $its) {
-                    try {
-                        if ($ci.Class -ne 43) { continue }
-                        $rt = [datetime]$ci.ReceivedTime
-                        if ($rt -lt $since) { continue }
-                        $mid = Get-MessageId $ci
-                        if (-not $human.ContainsKey($mid)) {
-                            $human[$mid] = [pscustomobject]@{ Folder = [string]$folder.Name; Subject = [string]$ci.Subject; Sender = [string]$ci.SenderName; Received = $rt; Categories = [string]$ci.Categories; Found = $false; SenderAdr = '' }
-                            try { $human[$mid].SenderAdr = ([string](Get-SenderSmtp $ci)).ToLower().Trim() } catch { }
-                        }
-                    }
-                    finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
-                }
-            }
+            $human = Read-HumanCopies $ns $mailbox $since $true
             Write-Host "人が処理したメール（$($since.ToString('yyyy/MM/dd')) 以降に受信）: $($human.Count) 件"
+        } else {
+            try {
+                $hc = Read-HumanCopies $ns $mailbox $since.AddDays(-1) $false
+                if ($null -ne $hc) { $human = $hc; $humanKnown = $true }
+            } catch { $humanKnown = $false }
         }
 
         # 調べるメール
@@ -3942,6 +4028,7 @@ else {
         }
         foreach ($row in $allRows) {
             $h = $null
+            $row.人の処理 = Get-HumanState $row $human $true
             if ($row.MessageId -and $human.ContainsKey($row.MessageId)) { $h = $human[$row.MessageId]; $h.Found = $true }
             $isPicked = (($picked -contains [string]$row.判定) -and $row.Listed)
             if ($h) {
@@ -3962,6 +4049,7 @@ else {
             if ($h.Found) { continue }
             $nr = New-Row
             $nr.照合 = '元のメールが見つからない'
+            $nr.人の処理 = "済み（控え「$($h.Folder)」）"
             $nr.理由 = '調べた範囲に、控えと同じメールがありません（元のメールが削除・移動された可能性）'
             $nr.受信日時 = $h.Received.ToString('yyyy/MM/dd HH:mm'); $nr.差出人 = $h.Sender; $nr.件名 = $h.Subject; $nr.フォルダ = $h.Folder; $nr.控えの分類項目 = (@(Get-CategoryList ([string]$h.Categories)) -join ', ')
             $out.Add($nr)
@@ -4047,7 +4135,7 @@ else {
                 "採点：$scoreText（添付で処理する $sPdf 件＋リンクの候補 $sLink 件。「採点」の列が × のメールが、足りない分です）。" +
                 "人はまだ処理していないが、請求書と思われるメールは $($hotRows.Count) 件（いちばん上の赤い表）。"
         if ($fatal) { $note = "$fatal ここまでの分です。" + $note }
-        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル', '見出し' | Where-Object { $UseTitle -or $_ -ne '見出し' }) $hotRows "人はまだ処理していないが、請求書と思われるメール：$($hotRows.Count) 件（フラグが「なし」＝まだ手つかず。「完了」＝完了になっているが、控えが見当たらない）" @('受信日時', '差出人', '件名', '添付ファイル', 'フラグ', '分類項目', '請求日', '理由')
+        Write-Report $csorted $htmlPath $csvPath '照合：人が処理したメールと、ツールが拾うメールの突き合わせ' $note @('人の処理', '照合', '採点', '優先度', '判定', '理由', '受信日時', '差出人', '件名', 'フォルダ', '分類項目', '控えの分類項目', 'フラグ', '差出人の区分', '請求日', '添付ファイル', '見出し' | Where-Object { $UseTitle -or $_ -ne '見出し' }) $hotRows "人はまだ処理していないが、請求書と思われるメール：$($hotRows.Count) 件（フラグが「なし」＝まだ手つかず。「完了」＝完了になっているが、控えが見当たらない）" @('受信日時', '差出人', '件名', '添付ファイル', 'フラグ', '分類項目', '請求日', '理由')
 
         Write-Host ''
         Write-Host '================ 照合 ================'
@@ -4266,6 +4354,9 @@ else {
     # --- 同じ名前になる添付を、元のファイル名の言葉で区別する ---
     #   （$rows は List[object]。@($rows) と書くと「引数の型が一致しません」で止まるので、そのまま回す）
     foreach ($dr in $rows) { if ($dr.判定 -eq '処理する') { try { Set-DistinctNames $dr } catch { } } }
+    # --- 人がもう処理したメールか（表示のためだけ。判定は変えない） ---
+    foreach ($dr in $rows) { try { $dr.人の処理 = Get-HumanState $dr $human $humanKnown } catch { } }
+    $humanText = Get-HumanCountText $rows
     # --- 予定の一覧 ---
     $htmlPath = Join-Path $logDir ("請求メール処理_$stamp.html")
     $csvPath  = Join-Path $logDir ("請求メール処理_$stamp.csv")
@@ -4274,11 +4365,12 @@ else {
     $todo   = @($sorted | Where-Object { $_.判定 -eq '処理する' })
     $cnt = @{}
     foreach ($k in $order.Keys) { $cnt[$k] = @($sorted | Where-Object { $_.判定 -eq $k }).Count }
-    $cols = @('判定', '理由', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果')
+    $cols = @('人の処理', '判定', '理由', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果')
 
     $scanSec = Get-ElapsedSeconds
     $note = "かかった時間 $(Format-Elapsed $scanSec)。調べたメール $count 件。処理する $($todo.Count) 件／要確認 $($cnt['要確認']) 件／要確認（リンク） $($cnt['要確認（リンク）']) 件／手作業で確認 $($cnt['手作業で確認']) 件。" +
             "関係なさそうなメール $hidden 件は、一覧に出していません。まだ何も変更していません。"
+    if ($humanText) { $note += "「人の処理」の列：$humanText（人の控えのフォルダにあるメールが「済み」です。判定には使っていません）。" }
     if ($fatal) { $note = "$fatal ここまでの分を表示しています。" + $note }
     Write-Report $sorted $htmlPath $csvPath '請求メール処理：予定の一覧（まだ実行していません）' $note $cols
 
@@ -4293,6 +4385,11 @@ else {
     Write-Host "  スキップ              : $($cnt['スキップ']) 件"
     if ($cnt['エラー'] -gt 0) { Write-Host "  エラー                : $($cnt['エラー']) 件" -ForegroundColor Red }
     Write-Host "  一覧に出していない    : $hidden 件（関係なさそうなメール）"
+    if ($humanText) {
+        Write-Host "人の処理（一覧の全部）  : $humanText"
+        $todoHuman = Get-HumanCountText $todo
+        if ($todoHuman) { Write-Host "  「処理する」の中では  : $todoHuman" }
+    }
     if ($resentCount -gt 0) { Write-Host "  再送・訂正版への差し替え : $resentCount 件（古いほうは格納しません。一覧の「理由」「格納するファイル名」に書いています）" -ForegroundColor Cyan }
     if ($script:OcrCount -gt 0) { Write-Host "（今回、新しく文字認識した添付 : $($script:OcrCount) 件）" }; if ($script:TitleCount -gt 0) { Write-Host "（今回、見出しを確かめるために読み直した添付 : $($script:TitleCount) 件。次回からは読み直しません）" }
     if ($script:OcrMissing) { Write-Host ("※ 文字認識が使えないため、添付の中身は確認できていません: " + $script:OcrNote) -ForegroundColor Yellow }
