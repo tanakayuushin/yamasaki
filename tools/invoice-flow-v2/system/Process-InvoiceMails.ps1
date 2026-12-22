@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-32'
+$ToolVersion = '2026-12-22-33'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -956,6 +956,30 @@ function Get-ResendKey {
 #   条件：前の名前に、6けた以上の番号（請求書の番号など。日付は数えない）が入っている／付け足しが「追加」「第2回」などではない
 $ReissueDays = 10
 if ($null -ne $Flow.ReissueWithinDays) { $ReissueDays = [int]$Flow.ReissueWithinDays }
+# お知らせのメール（カードの支払い金額の確定など。添付・リンクなし）：メールだけコピーする（false にすると、前のとおり「要確認」）
+$NoticeCopy = $true
+if ($null -ne $Flow.NoticeCopyMailOnly) { $NoticeCopy = [bool]$Flow.NoticeCopyMailOnly }
+# 文字を読み取れないスキャン：件名に「請求書」があり、添付が PDF 1 つのときは、請求書とみて処理する（false にすると、前のとおり「要確認」）
+$UnreadableBySubject = $true
+if ($null -ne $Flow.UnreadableBySubject) { $UnreadableBySubject = [bool]$Flow.UnreadableBySubject }
+$UnreadableMaxChars = 600       # これより多く読み取れている添付は「読み取れない」とはみなさない（請求書でない書類のおそれ）
+if ($null -ne $Flow.UnreadableMaxChars) { $UnreadableMaxChars = [int]$Flow.UnreadableMaxChars }
+# 返信のメール（件名の頭が RE:）か。上の2つの決まりは、返信のメールには使わない（やりとりの途中のメールを拾わないため）
+function Test-ReplySubject {
+    param([string]$Subject)
+    if ([string]::IsNullOrEmpty($Subject)) { return $false }
+    return [bool]($Subject.Normalize([Text.NormalizationForm]::FormKC) -match '^\s*(?:RE|返信)\s*:')
+}
+# 件名だけで請求書と言えるか：件名に「請求書」があり、ほかの書類の言葉（見積・注文書・請書・契約書 など）がなく、返信でもない
+function Test-SubjectInvoice {
+    param([string]$Subject)
+    if ([string]::IsNullOrEmpty($Subject)) { return $false }
+    if (Test-ReplySubject $Subject) { return $false }
+    $t = ConvertTo-MatchText $Subject
+    if (-not $t -or $t.IndexOf('請求書', [StringComparison]::Ordinal) -lt 0) { return $false }
+    foreach ($w in @($OtherDocFileWords)) { if ($w -and $t.IndexOf((ConvertTo-MatchText ([string]$w)), [StringComparison]::Ordinal) -ge 0) { return $false } }
+    return $true
+}
 function Test-ReissuePair {
     param($Fa, $Fb, $RowA, $RowB)
     if ($ReissueDays -le 0) { return $false }
@@ -2342,7 +2366,7 @@ function New-Row {
     return [pscustomobject][ordered]@{
         判定 = ''; 理由 = ''; 受信日時 = ''; 差出人 = ''; 件名 = ''; 請求日 = ''; コピー先 = ''; 格納先 = ''; 添付ファイル = ''; 格納するファイル名 = ''; 結果 = ''
         フォルダ = ''; 照合 = ''; 採点 = ''; 分類項目 = ''; フラグ = ''; 人の処理 = ''
-        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''; ResendMark = $false; ResendSubject = $false; Replaces = @(); リンクURL = ''; 見出し = ''; 控えの分類項目 = ''; TitleState = ''
+        EntryID = ''; StoreID = ''; MessageId = ''; CopyFolderName = ''; DestDir = ''; Files = @(); CopyExists = $false; Temps = @(); Listed = $true; LinkWeak = $false; SenderAdr = ''; 差出人の区分 = ''; Hashes = @(); 優先度 = ''; DateMiss = ''; DateSource = ''; TextWord = ''; ResendMark = $false; ResendSubject = $false; Replaces = @(); NoticeOnly = $false; BySubject = $false; リンクURL = ''; 見出し = ''; 控えの分類項目 = ''; TitleState = ''
     }
 }
 
@@ -3022,7 +3046,18 @@ function Get-MailJudgement {
             # （添付がすべて「見積書」「契約書」などの名前のときは、ここでは確認に回さない）
             $row.判定 = '要確認'
             if ($script:OcrMissing) { $row.理由 = '件名・本文に「請求書」とあるが、文字認識が使えず添付を確認できない' }
-            else { $row.理由 = '件名・本文に「請求書」とあるが、添付からは読み取れない（添付から読み取れた文字：' + $readChars + ' 文字' + $rotateNote + '）' }
+            else {
+                $row.理由 = '件名・本文に「請求書」とあるが、添付からは読み取れない（添付から読み取れた文字：' + $readChars + ' 文字' + $rotateNote + '）'
+                # 件名に「請求書」があり、添付が PDF 1 つだけのメールは、文字を読み取れなくても、請求書とみて処理する
+                $one = $null
+                if ($attObjs.Count -eq 1) { $one = $attObjs[0] }
+                if ($UnreadableBySubject -and $one -and $otherNamed -eq 0 -and [string]$one.Kind -eq 'PDF' -and -not [string]$one.From -and $readChars -le $UnreadableMaxChars -and (Test-SubjectInvoice $subject)) {
+                    $one.Level = 'strong'
+                    $one.Why = '件名に「請求書」があり、添付は PDF 1 つ'
+                    $row.判定 = '処理する'; $row.BySubject = $true
+                    $row.理由 = '件名に「請求書」があり、添付は PDF 1 つ（' + [string]$one.Name + '）。添付の文字は読み取れないが、請求書とみて処理します（添付から読み取れた文字：' + $readChars + ' 文字' + $rotateNote + '）。中身を確認してください'
+                }
+            }
         }
     }
 
@@ -3053,7 +3088,10 @@ function Get-MailJudgement {
                 $ww = ConvertTo-MatchText ([string]$w)
                 if ($ww -and $subjFlat -and $subjFlat.IndexOf($ww, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $nw = [string]$w; break }
             }
-            if ($nw) {
+            if ($nw -and $NoticeCopy -and $attObjs.Count -eq 0 -and -not (Test-ReplySubject $subject)) {
+                $row.判定 = '処理する'; $row.NoticeOnly = $true
+                $row.理由 = "件名に「$nw」（支払い金額などのお知らせ。添付・リンクはありません。メールだけコピーします）"
+            } elseif ($nw) {
                 $row.判定 = '要確認'; $row.理由 = "件名に「$nw」（支払い金額などのお知らせ。添付・リンクはありません。控えが必要か確認してください）"
             } else {
                 $row.判定 = '対象外'; $row.Listed = $CheckMode
@@ -3074,7 +3112,8 @@ function Get-MailJudgement {
             $monthOnly = @($attObjs | Where-Object { $_.Level -eq 'strong' -and $_.MonthDate }) | Select-Object -First 1
             if (-not $monthOnly) { $monthOnly = @($attObjs | Where-Object { $_.MonthDate }) | Select-Object -First 1 }
         }
-        if ($dated) { $invDate = [datetime]$dated.Date; $row.請求日 = $invDate.ToString('yyyy/MM/dd'); $row.DateSource = '年月日' }
+        if ($row.NoticeOnly) { $invDate = $Received; $row.請求日 = 'お知らせのメール（受信した月で処理）'; $row.DateSource = '受信した月' }
+        elseif ($dated) { $invDate = [datetime]$dated.Date; $row.請求日 = $invDate.ToString('yyyy/MM/dd'); $row.DateSource = '年月日' }
         elseif ($monthOnly) { $invDate = [datetime]$monthOnly.MonthDate; $row.請求日 = $invDate.ToString('yyyy/MM') + '（月だけ読み取り）'; $row.DateSource = [string]$monthOnly.MonthSource }
         else {
             # 添付から日付を読み取れないときは、ファイル名 → 件名 の「10月分」「11月請求書」などの月を使う
@@ -3142,6 +3181,13 @@ function Get-MailJudgement {
         $row.コピー先 = $copyLabel + '\' + $row.CopyFolderName
         if ($row.CopyExists) { $row.コピー先 += '（コピー済み）' }
         $row.格納先 = $row.DestDir
+        if ($row.NoticeOnly) {
+            # お知らせのメール：格納するファイルはない（メールだけコピーする）
+            $row.Files = @()
+            $row.格納するファイル名 = '（格納するファイルはありません。メールだけコピーします）'
+            $row.格納先 = ''
+        }
+        elseif ($row.BySubject) { $row.格納するファイル名 += '（添付の文字は読み取れていません。件名で請求書と判断）' }
     }
     return $row
 }
@@ -4191,6 +4237,8 @@ else {
                 } catch { $newerVer = '' }
                 if ($row.CopyFolderName -and -not $humanFolders.ContainsKey([string]$row.CopyFolderName)) { $row.優先度 = "低（コピー先の月の控えフォルダ「$($row.CopyFolderName)」がない）" }
                 elseif ($newerVer) { $row.優先度 = "低（あとから再送・訂正版が届いている：$newerVer）" }
+                elseif ($row.NoticeOnly) { $row.優先度 = '中（お知らせのメール。メールだけコピーします）' }
+                elseif ($row.BySubject) { $row.優先度 = '中（件名で請求書と判断。添付の文字は読み取れていません）' }
                 else { $row.優先度 = '高（請求書と判断）' }
             }
             elseif ($row.判定 -eq '要確認（リンク）' -and $row.LinkWeak) { $row.優先度 = '低（リンクが請求書用かは不明）' }
@@ -4295,6 +4343,10 @@ else {
         Write-Host ''
         Write-Host '---- 採点（人が処理したメールを、ツールがどこまで拾えたか） ----'
         Write-Host "  ① 添付（PDF・画像）を読み取って「処理する」 : $sPdf 件"
+        $sBySubj = @($csorted | Where-Object { $_.採点 -eq '○（添付）' -and $_.BySubject }).Count
+        $sNotice = @($csorted | Where-Object { $_.採点 -eq '○（添付）' -and $_.NoticeOnly }).Count
+        if ($sBySubj -gt 0) { Write-Host "       うち、添付の文字は読み取れないが、件名で請求書と判断 : $sBySubj 件" }
+        if ($sNotice -gt 0) { Write-Host "       うち、お知らせのメール（メールだけコピー）           : $sNotice 件" }
         Write-Host "  ② リンクで受け取る請求書の候補               : $sLink 件"
         if ($sBase -gt 0 -and $sGot -eq $sBase) {
             Write-Host "  ①＋② : $sGot 件 ／ 人が処理したメール $sBase 件  →  満点（100 点）" -ForegroundColor Green
@@ -4590,7 +4642,7 @@ else {
                     } else { $did += 'コピー済みのため省略' }
 
                     # 添付を格納（同じ中身のファイルがあれば入れない）
-                    if (-not (Test-Path -LiteralPath $row.DestDir)) { New-Item -ItemType Directory -Path $row.DestDir -Force | Out-Null }
+                    if (-not $row.NoticeOnly -and -not (Test-Path -LiteralPath $row.DestDir)) { New-Item -ItemType Directory -Path $row.DestDir -Force | Out-Null }
                     $saved = 0; $same = 0
                     # 再送・訂正版のときは、前に格納した古いファイルを「差し替え前」フォルダへ移してから入れる（消さない）
                     $movedOld = 0
@@ -4606,7 +4658,7 @@ else {
                         Copy-Item -LiteralPath $f.Temp -Destination (Get-FreeFilePath $row.DestDir $f.Name)
                         $saved++
                     }
-                    $did += "格納 $saved 件"
+                    if ($row.NoticeOnly) { $did += '格納なし（お知らせのメールのため、メールだけ）' } else { $did += "格納 $saved 件" }
                     if ($same -gt 0) { $did += "同じファイルがあり省略 $same 件" }
                     if ($movedOld -gt 0) { $did += "古いファイルを「$ReplacedFolderName」へ $movedOld 件" }
 
