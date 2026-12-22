@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-27'
+$ToolVersion = '2026-12-22-28'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1386,6 +1386,7 @@ function Get-ShortContent {
     }
     # 「〇〇株式会社工場新築工事」→「〇〇工場新築工事」（内容の名前には「株式会社」などを入れない）
     $s = $s -replace $CorpForm, ''
+    $s = $s -replace '^[株有](?=[ァ-ヶーA-Za-z])', ''     # 「(株)〇〇」のかっこが読み取れずに残った「株」
     if ($s.Length -lt 2) { return '' }
     foreach ($k in $KnownContents) {
         $kk = ConvertTo-MatchText ([string]$k)
@@ -1615,6 +1616,9 @@ function Get-NameWords {
     $t = [string]$FileName
     $t = $t -replace '\.[A-Za-z0-9]{1,5}$', ''
     $t = $t.Normalize([Text.NormalizationForm]::FormKC)
+    # 金額（「1,234,500円」「¥98,000」など）は、区別の言葉に使わない（コンマで切れて「500円」だけが残るため）
+    $t = $t -replace '[¥\\]?\d[\d,]*円', ' '
+    $t = $t -replace '¥\d[\d,]*', ' '
     $words = @()
     foreach ($w in @($t -split '[\s_\-\(\)\[\]【】「」『』<>・,、。:;/\\|]+')) {
         $v = [string]$w
@@ -1661,6 +1665,7 @@ function Set-DistinctNames {
                     # 「〇〇様邸置床工事」のように、内容とつながっているときは、内容より後ろだけを使う
                     $wm = ($wm.Replace($cont, '')) -replace $NameWordTrail, ''
                     if ($wm.Length -lt 2) { continue }
+                    if ($wm -match '^(?:計画|工事|新築工事|改修工事|改装工事|増築工事|の件|の分)$') { continue }   # これだけでは、何の区別にもならない
                     $w = $wm
                 }
                 $keep += $w
