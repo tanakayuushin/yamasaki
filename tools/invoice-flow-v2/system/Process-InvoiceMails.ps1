@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-22-24'
+$ToolVersion = '2026-12-22-25'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -847,6 +847,33 @@ function Find-IssuerCompany {
 # --- ファイル名から分かること：ほかの書類（見積書・注文請書など）か、何月分か ---
 $OtherDocFileWords = @('見積', '注文請書', '請書', '注文書', '発注書', '契約書', '履歴書', '経歴書')
 if ($null -ne $Flow.OtherDocFileWords) { $OtherDocFileWords = @($Flow.OtherDocFileWords | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+# --- 注文書のやりとりのメール（件名に「注文書」「注文請書」などがあり、「請求」がない）---
+#   このメールに付いている、ファイル名が番号だけの添付（スキャンの連番など）は、注文請書のことが多い。
+#   注文請書の用紙には「請求書」の文字が入っているため、中の文字だけでは請求書と見分けられない → 自動では処理せず「要確認」にする
+#   （ファイル名に「請求」などの言葉がある添付は、これまでどおり）
+$OrderSubjectWords = @('注文書', '注文請書', '請書', '発注書')
+if ($null -ne $Flow.OrderSubjectWords) { $OrderSubjectWords = @($Flow.OrderSubjectWords | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+# 件名が、注文書のやりとりのものなら、その言葉を返す（そうでなければ空）
+function Get-OrderSubjectWord {
+    param([string]$Subject)
+    if ([string]::IsNullOrEmpty($Subject)) { return '' }
+    $s = ConvertTo-MatchText $Subject
+    if (Test-ContainsAny $s @($Flow.Keyword1 | ForEach-Object { ConvertTo-MatchText ([string]$_) } | Where-Object { $_ })) { return '' }
+    foreach ($w in @($OrderSubjectWords | Sort-Object -Property Length -Descending)) {
+        $ww = ConvertTo-MatchText ([string]$w)
+        if ($ww -and $s.IndexOf($ww, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return [string]$w }
+    }
+    return ''
+}
+# ファイル名が番号だけか（スキャナーが付ける「20261214155546.pdf」「doc0432….pdf」など。何の書類か、名前からは分からない）
+function Test-NumberOnlyName {
+    param([string]$FileName)
+    if ([string]::IsNullOrEmpty($FileName)) { return $false }
+    $t = [string]$FileName
+    $t = $t -replace '\.[A-Za-z0-9]{1,5}$', ''
+    $t = $t.Normalize([Text.NormalizationForm]::FormKC)
+    return ($t -match '^(?:scan|doc|img|image|スキャン)?[\d\W_]+$')
+}
 # ファイル名が、ほかの書類の名前（見積書・注文請書など）で、「請求」が入っていないとき、その言葉を返す（そうでなければ空）
 function Get-OtherDocWord {
     param([string]$FileName)
@@ -2263,6 +2290,8 @@ function Get-MailJudgement {
     $row.SenderAdr = ([string]$senderAdr).ToLower().Trim()
     $textHasWeak   = Test-ContainsAny "$subject`n$body" $Flow.Keyword1
     $textHasStrong = Test-ContainsAny "$subject`n$body" $Flow.Keyword2
+    $orderSubject = ''
+    try { $orderSubject = [string](Get-OrderSubjectWord $subject) } catch { $orderSubject = '' }
     if ($textHasWeak) { $row.TextWord = 'あり' } else { $row.TextWord = 'なし' }
     # 「再送」「訂正」などの言葉（件名、または本文のはじめ）。再送・訂正版への差し替えの判断に使う
     try {
@@ -2372,6 +2401,10 @@ function Get-MailJudgement {
             if (Get-OtherDocWord ([string]$a.Name)) { $otherNamed++ }
             $c = Get-DocClass ([string]$text) $a.Name
             $a.Level = $c.Level; $a.Why = $c.Why
+            # 注文書のやりとりのメールで、ファイル名が番号だけの添付：注文請書のことが多いので、自動では処理しない
+            if ($a.Level -eq 'strong' -and $orderSubject -and (Test-NumberOnlyName ([string]$a.Name))) {
+                $a.Level = 'weak'; $a.Why = "件名が「$orderSubject」のメールで、ファイル名が番号だけの添付（注文請書のことが多いため、自動では処理しません）"
+            }
             # 大きな見出しで確かめる（「請求」の文字がある添付だけ）：見出しが「請求書」なら、請求書と判断する
             if ($UseTitle -and $text -and (Test-ContainsAny ([string]$text) $Flow.Keyword1)) {
                 try {
@@ -3616,6 +3649,7 @@ else {
             }
             elseif ($row.判定 -eq '要確認（リンク）' -and $row.LinkWeak) { $row.優先度 = '低（リンクが請求書用かは不明）' }
             elseif ($row.判定 -eq '要確認' -and ([string]$row.理由).StartsWith('ファイル名は「')) { $row.優先度 = '低（ファイル名が、ほかの書類）' }
+            elseif ($row.判定 -eq '要確認' -and ([string]$row.理由).StartsWith('件名が「')) { $row.優先度 = '低（注文書のやりとりで、ファイル名が番号だけ）' }
             else { $row.優先度 = '中' }
         }
         $porder = @{ '高' = 0; '中' = 1; '低' = 2 }
@@ -3640,6 +3674,7 @@ else {
                     if ($sr.判定 -eq '手作業で確認') { $sw = '手作業で確認：パスワード付きZIPなど、中を見られない' }
                     elseif ($sy -like '*添付・リンクはありません*') { $sw = 'お知らせ：添付もリンクもないメール' }
                     elseif ($sy -like '*添付からは読み取れない*') { $sw = '添付の文字を読み取れない' }
+                    elseif ($sy.StartsWith('件名が「')) { $sw = '注文書のやりとりで、ファイル名が番号だけ' }
                     elseif ($sy -like '*自動では処理しません*') { $sw = '件名・本文に「請求」がない' }
                     elseif ($sy.StartsWith('ファイル名は「')) { $sw = 'ファイル名が、ほかの書類' }
                     else { $sw = [string]$sr.判定 }
