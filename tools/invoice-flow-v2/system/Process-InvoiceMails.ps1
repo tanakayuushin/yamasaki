@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-04-22'
+$ToolVersion = '2026-12-22-23'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -2779,8 +2779,12 @@ $outlook = New-Object -ComObject Outlook.Application
 $ns      = $outlook.GetNamespace('MAPI')
 $mailbox = [string]$Olk.Mailbox
 $markCategory = [string]$Olk.MarkCategory
+# 処理したメールに、しるしの分類項目を付けるか。初期値は false（付けない。コピー元にもコピー先にも、分類項目を付けない）
+#   付けるときだけ、config.json の "Outlook" に "AddMarkCategory": true を書く
+$addMark = $false
+if ($null -ne $Olk.AddMarkCategory) { $addMark = [bool]$Olk.AddMarkCategory }
 $markOriginal = $false
-if ($null -ne $Olk.MarkOriginal) { $markOriginal = [bool]$Olk.MarkOriginal }
+if ($addMark -and $null -ne $Olk.MarkOriginal) { $markOriginal = [bool]$Olk.MarkOriginal }
 $copied = @{}
 $copyLabel = [string]$Olk.CopyRoot
 $copyMailbox = $mailbox
@@ -3007,6 +3011,7 @@ if ($Reset) {
     Write-Host "コピー先（Outlook） : $copyLabel\○月分"
     Write-Host "  取り除くメール    : $mailCount 件（Outlook の「削除済みアイテム」へ移します）"
     if (-not $resetAll) { Write-Host "  残すメール        : $keepMails 件（分類「$markCategory」が付いていないため、さわりません）" }
+    if (-not $resetAll -and -not $addMark) { Write-Host '  ※ 今は、処理したメールに分類項目を付けない設定です。この設定でコピーしたメールは、見分けられないので、さわりません。' -ForegroundColor Yellow }
     if ($otherMails -gt 0) { Write-Host "  ほかのフォルダ    : $otherMails 件（コピー先の中でも、○月分以外のフォルダにあるものは、さわりません）" }
     if (-not $copyRoot) { Write-Host '  ※ コピー先のフォルダが見つかりません（まだ1通もコピーしていない場合は、このままで大丈夫です）' -ForegroundColor Yellow }
     Write-Host "格納先（フォルダ）  : $storageRoot"
@@ -3295,7 +3300,7 @@ else {
     }
     # しるしの分類項目を、コピー元（受信トレイ側の本物のメール）にも付けるか。false（初期値）ならコピー先にだけ付ける
     $markOriginal = $false
-    if ($null -ne $Olk.MarkOriginal) { $markOriginal = [bool]$Olk.MarkOriginal }
+    if ($addMark -and $null -ne $Olk.MarkOriginal) { $markOriginal = [bool]$Olk.MarkOriginal }
     $copyLabel = [string]$Olk.CopyRoot
     if ([string]$Olk.CopyMailbox) { $copyLabel = $copyMailbox + '\' + [string]$Olk.CopyRoot }
 
@@ -3828,7 +3833,8 @@ else {
     Write-Host ''
     Write-Host "コピー先（Outlook）     : $copyLabel\○月分"
     Write-Host "格納先（フォルダ）      : $storageRoot\<年>\<月>"
-    if ($markOriginal) { Write-Host "付ける分類項目          : $markCategory（コピー元とコピー先）" } else { Write-Host "付ける分類項目          : $markCategory（コピー先だけ）" }
+    if (-not $addMark -or -not $markCategory) { Write-Host '付ける分類項目          : なし（コピー元にもコピー先にも、分類項目を付けません）' }
+    elseif ($markOriginal) { Write-Host "付ける分類項目          : $markCategory（コピー元とコピー先）" } else { Write-Host "付ける分類項目          : $markCategory（コピー先だけ）" }
     Write-Host "予定の一覧              : $htmlPath"
     Write-Host ("かかった時間            : " + (Format-Elapsed $scanSec) + "（メールを調べ終わるまで）")
     try { Start-Process -FilePath $htmlPath } catch { }
@@ -3892,8 +3898,8 @@ else {
                     if ($same -gt 0) { $did += "同じファイルがあり省略 $same 件" }
                     if ($movedOld -gt 0) { $did += "古いファイルを「$ReplacedFolderName」へ $movedOld 件" }
 
-                    # しるしの分類項目（コピー元とコピー先）
-                    if ($markCategory) {
+                    # しるしの分類項目（設定で「付ける」にしているときだけ。初期値は付けない）
+                    if ($addMark -and $markCategory) {
                         if ($markOriginal) { Add-MailCategory $mail $markCategory }
                         if ($copyItem) { Add-MailCategory $copyItem $markCategory }
                         if ($markOriginal) { $did += '分類' } elseif ($copyItem) { $did += '分類（コピー先だけ）' }
