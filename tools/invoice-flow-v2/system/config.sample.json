@@ -9,6 +9,7 @@
     "CopyMailbox": "",
     "CopyRoot": "受信トレイ\\99.テスト",
     "CopyFolderName": "{M}月分",
+    "CopyRemoveCategories": [],
     "ExcludeRoots": [],
     "AddMarkCategory": false,
     "MarkCategory": "自動確認済み",
@@ -182,6 +183,7 @@
   },
   "Check": {
     "DoneCategories": [],
+    "StorageFolder": "",
     "Folder": "受信トレイ\\請求書",
     "MonthsBack": 6
   },
