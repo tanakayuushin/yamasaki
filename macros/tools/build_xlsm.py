@@ -4,6 +4,7 @@
 
   python3 build_xlsm.py 元ブック.xlsx モジュール.bas 出力.xlsm [実行するSub名 ボタンの文字] [--no-button-on シート名,...]
   （モジュール.bas はカンマ区切りで複数指定できる）
+  --sheet-buttons "シート名=Sub名|文字@c1,r1,c2,r2;..." で、そのシートの指定位置（0 始まりの列,行）にボタンを置く
   （ボタンを複数置くときは "Sub名1;Sub名2" "文字1;文字2" のように ; で区切る）
 
 最後の 2 つを指定すると、各シートの表の右側（O2 付近）に
@@ -402,11 +403,32 @@ DRAWING_WRAP = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 DRAWING_XML = """<xdr:twoCellAnchor><xdr:from><xdr:col>{c1}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>{c2}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="[0]!{macro}" textlink=""><xdr:nvSpPr><xdr:cNvPr id="{id}" name="MacroButton{id}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="2E75B6"/></a:solidFill><a:ln w="9525"><a:solidFill><a:srgbClr val="1F4E79"/></a:solidFill></a:ln></xdr:spPr><xdr:style><a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></xdr:style><xdr:txBody><a:bodyPr vertOverflow="clip" horzOverflow="clip" rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr kumimoji="1" lang="ja-JP" altLang="en-US" sz="1200" b="1"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:rPr><a:t>{label}</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>"""
 
 
-def add_button(zin, names, patched, sheet_file, buttons, cell_from=(14, 1), cell_to=(17, 4)):
+def add_button(zin, names, patched, sheet_file, buttons, cell_from=(14, 1), cell_to=(17, 4), append=False):
     """sheet_file に、クリックでマクロを実行する図形ボタンを追加する。
-    buttons は [(マクロ名, ボタンの文字), ...]。複数あれば縦に並べる（0 始まりの列・行で位置指定）"""
-    if "<drawing " in patched.get(sheet_file, zin.read(sheet_file).decode("utf-8")):
-        return  # 既に図形があるシートには手を付けない
+    buttons は [(マクロ名, ボタンの文字), ...]。複数あれば縦に並べる（0 始まりの列・行で位置指定）。
+    append=True のときは、既に図形があるシートでもその drawing に追記する"""
+    sheet_xml_now = patched.get(sheet_file, zin.read(sheet_file).decode("utf-8"))
+    if "<drawing " in sheet_xml_now:
+        if not append:
+            return  # 既に図形があるシートには手を付けない
+        # 既存の drawing パーツに anchor を追記する
+        rels_path = sheet_file.replace("worksheets/", "worksheets/_rels/") + ".rels"
+        rels_now = patched.get(rels_path) or zin.read(rels_path).decode("utf-8")
+        did = re.search(r'<drawing [^>]*r:id="([^"]+)"', sheet_xml_now).group(1)
+        tgt = re.search(r'<Relationship [^>]*Id="%s"[^>]*Target="([^"]+)"' % did, rels_now) or \
+              re.search(r'<Relationship [^>]*Target="([^"]+)"[^>]*Id="%s"' % did, rels_now)
+        drawing_path = "xl/" + tgt.group(1).replace("../", "")
+        dxml = patched.get(drawing_path) or zin.read(drawing_path).decode("utf-8")
+        ids = [int(x) for x in re.findall(r'<xdr:cNvPr id="(\d+)"', dxml)]
+        next_id = (max(ids) + 1) if ids else 2
+        height = cell_to[1] - cell_from[1]
+        anchors = ""
+        for i, (macro, label) in enumerate(buttons):
+            r1 = cell_from[1] + i * (height + 1)
+            anchors += DRAWING_XML.format(c1=cell_from[0], r1=r1, c2=cell_to[0], r2=r1 + height,
+                                          macro=macro, label=label, id=next_id + i)
+        patched[drawing_path] = dxml.replace("</xdr:wsDr>", anchors + "</xdr:wsDr>")
+        return
     n = 1
     while "xl/drawings/drawing%d.xml" % n in names or "xl/drawings/drawing%d.xml" % n in patched:
         n += 1
@@ -458,8 +480,9 @@ def load_bas(path):
     return name, src
 
 
-def build_xlsm(src_xlsx, bas_path, out_xlsm, buttons=None, no_button_sheets=()):
-    """bas_path はカンマ区切りで複数指定できる。no_button_sheets に入れたシート名にはボタンを置かない"""
+def build_xlsm(src_xlsx, bas_path, out_xlsm, buttons=None, no_button_sheets=(), sheet_buttons=None):
+    """bas_path はカンマ区切りで複数指定できる。no_button_sheets に入れたシート名にはボタンを置かない。
+    sheet_buttons は {シート名: [((マクロ, 文字), (c1, r1, c2, r2)), ...]} で、そのシートの指定位置にだけ置く"""
     std_modules = [load_bas(bp.strip()) for bp in bas_path.split(",") if bp.strip()]
     mod_name = ",".join(m[0] for m in std_modules)
     zin = zipfile.ZipFile(src_xlsx)
@@ -517,6 +540,16 @@ def build_xlsm(src_xlsx, bas_path, out_xlsm, buttons=None, no_button_sheets=()):
         for sf in sheet_files:   # 指定シート以外すべてにボタンを置く（どのシートからでも実行できるように）
             if sf not in skip_files:
                 add_button(zin, names, patched, sf, buttons)
+    if sheet_buttons:
+        sheet_names = dict(re.findall(r'<sheet [^>]*name="([^"]+)"[^>]*r:id="([^"]+)"', wb_xml))
+        rels = zin.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+        rid_to_target = dict(re.findall(r'Id="([^"]+)"[^>]*Target="([^"]+)"', rels))
+        for nm, items in sheet_buttons.items():
+            if nm not in sheet_names:
+                continue
+            sf = "xl/" + rid_to_target[sheet_names[nm]].lstrip("/").replace("xl/", "", 1)
+            for (macro_label, (c1, r1, c2, r2)) in items:
+                add_button(zin, names, patched, sf, [macro_label], (c1, r1), (c2, r2), append=True)
 
     vba_bin = build_vba_project(std_modules, codenames)
 
@@ -541,6 +574,21 @@ def build_xlsm(src_xlsx, bas_path, out_xlsm, buttons=None, no_button_sheets=()):
 if __name__ == "__main__":
     args = sys.argv[1:]
     no_btn = ()
+    sheet_buttons = None
+    if "--sheet-buttons" in args:
+        # 例: --sheet-buttons "文面=添付PDF1を選ぶ|PDF1を選ぶ@15,35,18,37;添付PDF2を選ぶ|PDF2を選ぶ@15,37,18,39"
+        i = args.index("--sheet-buttons")
+        sheet_buttons = {}
+        for spec in args[i + 1].split("//"):
+            nm, rest = spec.split("=", 1)
+            lst = []
+            for one in rest.split(";"):
+                ml, pos = one.rsplit("@", 1)
+                macro, _, label = ml.partition("|")
+                c1, r1, c2, r2 = [int(x) for x in pos.split(",")]
+                lst.append(((macro.strip(), (label or macro).strip()), (c1, r1, c2, r2)))
+            sheet_buttons[nm.strip()] = lst
+        del args[i:i + 2]
     if "--no-button-on" in args:
         i = args.index("--no-button-on")
         no_btn = tuple(args[i + 1].split(","))
@@ -558,5 +606,5 @@ if __name__ == "__main__":
         for i, m in enumerate(macros):
             lab = labels[i] if i < len(labels) and labels[i] else m
             buttons.append((m.strip(), lab.strip()))
-    name, cns = build_xlsm(sys.argv[1], sys.argv[2], sys.argv[3], buttons, no_btn)
+    name, cns = build_xlsm(sys.argv[1], sys.argv[2], sys.argv[3], buttons, no_btn, sheet_buttons)
     print("作成しました:", sys.argv[3], "モジュール:", name, "シート:", cns)

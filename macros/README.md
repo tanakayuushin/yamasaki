@@ -3,6 +3,7 @@
 `ConsolidateCompanies.bas` は、「依頼リスト」シートに工種ごとに入力した業者を、
 業者ごとに 1 行へまとめて「Sheet1」に書き出すマクロです。ボタン（マクロ）は 2 つあります。
 まとめた Sheet1 は、同じブックの `MailDraftCreator.bas`（Outlook 下書きメール作成）がそのまま宛先データとして使います。
+`AttachmentPicker.bas` は、全メールに添付する PDF（最大 2 つ）をエクスプローラーから選ぶためのものです。
 
 | ボタン | まとめ方 |
 |---|---|
@@ -17,7 +18,7 @@
 |---|---|
 | **依頼リスト** | 入力用。依頼する業者・工種などを 1 行ずつ書く（同じ業者が何行あってもよい） |
 | **Sheet1** | 出力用。ボタンを押すと見出し行より下が消され、業者ごとに 1 行にまとめた結果が書かれる。「Outlook下書きメール作成」はこのシートを 3 行目から読む |
-| **文面** | メールの件名（B1）と本文（B3）。「Outlook下書きメール作成」ボタンもここにある |
+| **文面** | メールの件名（B1）と本文（B3）。「Outlook下書きメール作成」ボタンと、添付 PDF の指定欄（B36・B38）、「PDF1を選ぶ」「PDF2を選ぶ」「添付を外す」ボタンがここにある |
 
 どちらも見出しは 2 行目、A 列は余白、列は次のとおりです（Sheet1 は見出しの文字で列を対応づけるので、列の順番が違っても構いません）。
 
@@ -72,6 +73,9 @@
 4. 結果は「Sheet1」に出ます。依頼リストを直したら何回でも押し直せます（Sheet1 は毎回書き直されます）
 5. そのまま「文面」シートの「Outlook下書きメール作成」ボタンを押すと、Sheet1 の各行に 1 通ずつ Outlook の下書きができます
    （メールアドレスが空欄の行があると、そこで中止されます。担当者が空欄の行は自動で「御中」になります）
+6. 全メールに PDF を添付したいときは、「文面」シートの「PDF1を選ぶ」「PDF2を選ぶ」ボタンでエクスプローラーからファイルを選びます
+   （最大 2 つ。選んだパスが B36・B38 に入ります。パスを直接貼り付けても可。空欄なら添付しません。
+   「添付を外す」で両方とも空欄に戻ります。ファイルが見つからないときは下書きを 1 通も作らずに中止します）
 
 ## 自分のブックに組み込む場合
 
@@ -119,11 +123,12 @@ Excel 不要、Python 3 標準ライブラリのみで動くツールが `tools/
 | `add_sheet_copy.py` | シートを XML レベルで複製して別名で追加（「依頼リスト」を Sheet1 から作る） |
 | `inject_cells.py` | 既存セルに値を書き込む（サンプルデータ投入。書式・図形・マクロは保持） |
 | `add_text_sheet.py` | 文字だけのシートを追加（「文面」シートが無いブック用） |
-| `build_xlsm.py` | `.bas`（複数可）を VBA プロジェクトとして組み込み、実行ボタンを置く |
+| `build_xlsm.py` | `.bas`（複数可）を VBA プロジェクトとして組み込み、実行ボタンを置く（`--sheet-buttons` で特定シートの指定位置にも置ける） |
 
 ```bash
 python3 macros/tools/add_sheet_copy.py 元ブック.xlsm 2シート版.xlsm Sheet1 依頼リスト 0
-python3 macros/tools/build_xlsm.py 2シート版.xlsm "macros/ConsolidateCompanies.bas,macros/MailDraftCreator.bas" macros/業者集約マクロ付き.xlsm "業者を1行に集約;業者と担当者ごとに集約" "業者を1行に集約;業者と担当者ごとに集約" --no-button-on 文面
+python3 macros/tools/inject_cells.py 2シート版.xlsm 添付欄付き.xlsm 文面 添付欄.json   # A36/B36/A38/B38 のラベルと空欄
+python3 macros/tools/build_xlsm.py 添付欄付き.xlsm "macros/ConsolidateCompanies.bas,macros/MailDraftCreator.bas,macros/AttachmentPicker.bas" macros/業者集約マクロ付き.xlsm "業者を1行に集約;業者と担当者ごとに集約" "業者を1行に集約;業者と担当者ごとに集約" --no-button-on 文面 --sheet-buttons "文面=添付PDF1を選ぶ|PDF1を選ぶ@15,35,18,37;添付PDF2を選ぶ|PDF2を選ぶ@15,37,18,39;添付PDFを外す|添付を外す@15,39,18,41"
 ```
 
 自分のブックにボタンを付けたい場合は、Excel で「挿入」→「図形」で四角形を置き、

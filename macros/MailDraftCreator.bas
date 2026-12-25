@@ -20,6 +20,9 @@ Public Sub Outlook下書きメール作成()
     Dim personName As String
     Dim workType As String
     Dim toAddress As String
+    Dim attachPaths(1 To 2) As String
+    Dim attachCount As Long
+    Dim i As Long
 
     On Error GoTo ErrorHandler
 
@@ -41,6 +44,24 @@ Public Sub Outlook下書きメール作成()
         MsgBox "シート「文面」のセルB3に本文がありません。処理を中止します。", vbExclamation
         Exit Sub
     End If
+
+    ' 全メールに添付する PDF（最大 2 つ）をシート「文面」から取得し、ファイルがあるか確認します。
+    ' （「添付PDF1を選ぶ」「添付PDF2を選ぶ」ボタンで選ぶか、セルにパスを貼り付ける。空欄なら添付しない）
+    attachCount = 0
+    For i = 1 To 2
+        Dim attachPath As String
+        attachPath = Trim$(CStr(wsText.Range(IIf(i = 1, ATTACH1_CELL, ATTACH2_CELL)).Value))
+        attachPath = Replace(attachPath, """", "")                  ' 「パスのコピー」の引用符を外す
+        If Len(attachPath) > 0 Then
+            If Dir(attachPath) = "" Or Right$(attachPath, 1) = "\" Then
+                MsgBox "添付ファイルが見つかりません。処理を中止します。" & vbCrLf & attachPath & vbCrLf & vbCrLf & _
+                       "シート「文面」の添付PDF" & i & "（セル" & IIf(i = 1, ATTACH1_CELL, ATTACH2_CELL) & "）を確認してください。", vbExclamation
+                Exit Sub
+            End If
+            attachCount = attachCount + 1
+            attachPaths(attachCount) = attachPath
+        End If
+    Next i
 
     ' 起動済みのOutlook(classic)を操作するためのアプリケーションオブジェクトを取得します。
     Set outlookApp = GetOutlookApplication()
@@ -104,6 +125,9 @@ Public Sub Outlook下書きメール作成()
             .To = toAddress
             .Subject = subjectText
             .Body = bodyText
+            For i = 1 To attachCount
+                .Attachments.Add attachPaths(i)
+            Next i
             .Save
         End With
 
@@ -111,6 +135,7 @@ Public Sub Outlook下書きメール作成()
     Next rowNo
 
     MsgBox createdCount & "件のメールをOutlookの下書きに保存しました。" & vbCrLf & _
+           IIf(attachCount > 0, "添付ファイル：" & attachCount & " 件" & vbCrLf, "") & _
            "メール送信は実行していません。", vbInformation
     Exit Sub
 
