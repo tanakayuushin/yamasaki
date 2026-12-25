@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-04'
+$ToolVersion = '2026-12-25-05'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -690,6 +690,18 @@ function Remove-MailTags {
     $Item.Categories = ($keep -join ', ')
     $Item.Save()
     return $gone
+}
+
+# エラーの、いちばん元の原因の文（「…の呼び出し中に例外が発生しました: "…"」の、中の文）
+function Get-ErrorText {
+    param($ErrorRecord)
+    $e = $null
+    try { $e = $ErrorRecord.Exception } catch { $e = $null }
+    if (-not $e) { return [string]$ErrorRecord }
+    while ($e.InnerException) { $e = $e.InnerException }
+    $m = ([string]$e.Message).Trim()
+    if (-not $m) { $m = [string]$ErrorRecord.Exception.Message }
+    return $m
 }
 
 # 同じ中身のファイルが、そのフォルダにすでにあるか
@@ -2037,7 +2049,7 @@ function Get-ValueKind {
     }
     if ($Col -eq '人の処理') { if ($v.StartsWith('済み')) { return 'hdone' } elseif ($v.StartsWith('分類項目だけ')) { return 'hcat' } else { return 'hyet' } }
     if ($Col -eq '確認') {
-        if ($v -like '未処理*' -or $v -eq 'コピー失敗') { return 'err' }
+        if ($v -like '未処理*' -or $v -eq 'コピー失敗' -or $v -eq '確認できない') { return 'err' }
         if ($v -eq 'コピーした') { return 'do' }
         if ($v -eq 'コピーもれ？' -or $v -eq '保存もれ？') { return 'man' }
         if ($v -eq '保存もれ？（リンク）' -or $v -eq '要確認' -or $v -eq 'ツールがコピー済み') { return 'chk' }
@@ -2079,7 +2091,7 @@ function Get-ValueRank {
     if ($Col -eq '判定') { $order = @('処理する', '要確認', '要確認（リンク）', '手作業で確認', 'エラー', 'メールを取り除く', 'ファイルを取り出す', '分類を外す', 'スキップ', '処理済み', '対象外') }
     elseif ($Col -eq '照合') { $order = @('一致', 'ツールだけ', '取りこぼし', '元のメール', 'スキップ') }
     elseif ($Col -eq '保存') { $order = @('なし', '一部なし', 'リンク・見当たらない', 'ほかのメールの分あり', '似た名前あり', 'リンク・似た名前あり', 'あり（別', 'あり（', 'あり', '添付なし', '調べられない') }
-    if ($Col -eq '確認') { $order = @('コピー失敗', 'コピーした', '未処理（請求書）', '未処理（リンク）', 'コピーもれ？', '保存もれ？', '保存もれ？（リンク）', '要確認', 'ツールがコピー済み', '対応不要らしい', '確認済み', '処理済み') }
+    if ($Col -eq '確認') { $order = @('コピー失敗', '確認できない', 'コピーした', '未処理（請求書）', '未処理（リンク）', 'コピーもれ？', '保存もれ？', '保存もれ？（リンク）', '要確認', 'ツールがコピー済み', '対応不要らしい', '確認済み', '処理済み') }
     for ($i = 0; $i -lt $order.Count; $i++) {
         if ($Col -eq '判定' -or $Col -eq '確認') { if ($v -eq $order[$i]) { return $i } }
         elseif ($v.StartsWith($order[$i])) { return $i }
@@ -2104,10 +2116,11 @@ function Get-ValueHint {
     if ($Col -eq '確認') {
         if ($v -eq 'コピーした') { return '今回、ツールがコピー先へコピーしたメール。中身を確認して、PDF を保存してください' }
         if ($v -eq 'コピー失敗') { return 'コピーしようとして、できなかったメール。「理由」の列を見てください' }
+        if ($v -eq '確認できない') { return 'ツールが調べている途中でエラーになり、請求書かどうかを確かめられなかったメール。開いて見てください' }
         if ($v -eq 'ツールがコピー済み') { return '前にツールがコピーしたメール。人の控えには、まだありません' }
         if ($v -eq '未処理（請求書）') { return '請求書の添付があるのに、人の控えにも、コピー先にもコピーがないメール' }
         if ($v -eq '未処理（リンク）') { return 'リンクで受け取る請求書なのに、人の控えにコピーがないメール（ツールではコピーしません）' }
-        if ($v -eq 'コピーもれ？') { return '分類項目は付いているのに、人の控えにコピーがないメール' }
+        if ($v -eq 'コピーもれ？') { return '保存先に PDF はあるのに、人の控えにメールのコピーがないメール' }
         if ($v -eq '保存もれ？') { return '人はコピー済みだが、保存先に PDF が見当たらないメール' }
         if ($v -eq '保存もれ？（リンク）') { return '人はコピー済みのリンクの請求書で、保存先にそれらしいファイルがないメール（目安）' }
         if ($v -eq '要確認') { return '請求書かもしれないが、言い切れないメール。人はまだ処理していません' }
@@ -2200,7 +2213,7 @@ function Write-Report {
     $hasMore = $false
     foreach ($c in $shown) { if ($disp -notcontains $c) { $disp += $c; $hasMore = $true } }
     $badgeCols = @('確認', '人の処理', '保存', '照合', '採点', '優先度', '判定', '結果')
-    $colClass = @{ '受信日時' = 'dt'; '差出人' = 'from'; '件名' = 'subj'; '理由' = 'why'; '添付ファイル' = 'att'; '格納するファイル名' = 'att'; 'コピー先' = 'cp'; '保存先のファイル' = 'att'; 'フォルダ' = 'nw'; 'フラグ' = 'nw' }
+    $colClass = @{ '受信日時' = 'dt'; '差出人' = 'from'; '件名' = 'subj'; '理由' = 'why'; '添付ファイル' = 'att'; '格納するファイル名' = 'att'; 'コピー先' = 'cp'; '保存先のファイル' = 'att'; 'フォルダ' = 'nw'; 'フラグ' = 'nw'; '見立て' = 'mt' }
 
     # 画面の中の小さなプログラム（さがす・並べ替え・行を開く）。動かせない環境でも、一覧と絞り込みのボタンは使える
     $js = @'
@@ -2262,6 +2275,9 @@ a{color:#0b57d0}
 h1{font-size:22px;margin:0 0 6px;font-weight:700}
 h2{font-size:16px;margin:26px 0 8px;font-weight:700}
 .note{margin:0 0 14px;padding:10px 14px;background:#fff;border:1px solid #dfe3e9;border-left:4px solid #5b6b84;border-radius:6px;color:#333b4a}
+.note .notelead{margin:0;font-weight:600;color:#1f2733}
+.note ul{margin:6px 0 0;padding-left:20px}
+.note li{margin:3px 0}
 details.help{margin:0 0 14px;background:#fff;border:1px solid #dfe3e9;border-radius:6px}
 details.help summary{padding:8px 14px;cursor:pointer;color:#0b57d0}
 details.help ul{margin:0;padding:2px 14px 12px 34px;color:#333b4a}
@@ -2306,7 +2322,7 @@ tr.r:hover td{background:#f6f8fb}
 tr.r.h{display:none}
 td.no{white-space:nowrap;text-align:right;color:#5d6473}
 td.dt,td.nw{white-space:nowrap}
-td.from{min-width:7em}td.subj{min-width:10em}td.why{min-width:11em}td.att{min-width:9em}td.cp{min-width:7em}
+td.from{min-width:7em}td.subj{min-width:10em}td.why{min-width:11em}td.att{min-width:9em}td.cp{min-width:7em}td.mt{min-width:7.5em}
 td.bc{white-space:nowrap}
 .js tr.r{cursor:pointer}
 .js tr.r:not(.open) td .c{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
@@ -2350,7 +2366,15 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
 </style></head><body>
 '@)
     [void]$sb.Append("<h1>$(ConvertTo-HtmlText $Title)</h1>")
-    if ($Note) { [void]$sb.Append("<p class=""note"">$(ConvertTo-HtmlText $Note)</p>") }
+    if ($Note) {
+        $noteLines = @(([string]$Note) -split "`n" | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+        if ($noteLines.Count -le 1) { [void]$sb.Append("<p class=""note"">$(ConvertTo-HtmlText $Note)</p>") }
+        else {
+            [void]$sb.Append("<div class=""note""><p class=""notelead"">$(ConvertTo-HtmlText $noteLines[0])</p><ul>")
+            for ($ni = 1; $ni -lt $noteLines.Count; $ni++) { [void]$sb.Append("<li>$(ConvertTo-HtmlText $noteLines[$ni])</li>") }
+            [void]$sb.Append('</ul></div>')
+        }
+    }
     # 番号と、Outlook での場所を、一覧と同じ名前の .ids ファイルに控える
     if ($hasNo) {
         try { [System.IO.File]::WriteAllLines([IO.Path]::ChangeExtension($HtmlPath, '.ids'), $idLines.ToArray(), (New-Object System.Text.UTF8Encoding($false))) } catch { }
@@ -2358,7 +2382,7 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
     # 使い方（たたんでおく）
     [void]$sb.Append('<details class="help"><summary>この画面の使い方（メールの開き方・絞り込み・さがす・並べ替え）</summary><ul>')
     [void]$sb.Append('<li>上の数のボタンを押すと、その行だけを表示します。「すべて」で元に戻ります。</li>')
-    [void]$sb.Append('<li>「人の処理」の列：人がもう処理したメールは「✔ 済み」、まだのメールは「● まだ」です（人の控えのフォルダに同じメールがあるかどうかで見ています）。「▲ 分類項目だけ」は、人が付ける分類項目はあるのに、控えのフォルダにないメールです。</li>')
+    [void]$sb.Append('<li>「人の処理」の列：人がもう処理したメールは「✔ 済み」、まだのメールは「● まだ」です（人の控えのフォルダに同じメールがあるかどうかで見ています）。' + $(if ($HumanDoneCategories.Count -gt 0) { '「▲ 分類項目だけ」は、人が付ける分類項目はあるのに、控えのフォルダにないメールです。' } else { '' }) + '</li>')
     [void]$sb.Append('<li>「さがす」に文字を入れると、その文字がある行だけを表示します（差出人・件名・ファイル名など）。</li>')
     [void]$sb.Append('<li>表の見出し（「受信日時」など）を押すと、その列で並べ替えます。もう一度押すと逆の順になります。</li>')
     [void]$sb.Append('<li>長い文は3行までで切っています。行を押すと、その行の全部が見えます。</li>')
@@ -2459,7 +2483,7 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
                 [void]$css.Append('#' + $id + ':checked~.hum label[for=' + $id + ']' + $on)
                 [void]$hum.Append('<label class="seg ' + $hk + '" for="' + $id + '">' + (ConvertTo-HtmlText $label) + '<small>' + [string]$g.Count + ' 件</small></label>')
             }
-            [void]$hum.Append('<span class="hint">「済み」＝人の控えのフォルダに同じメールがある。「分類項目だけ」＝人が付ける分類項目はあるが、控えにない。上の数のボタンと組み合わせて絞り込めます。</span>')
+            [void]$hum.Append('<span class="hint">「済み」＝人の控えのフォルダに同じメールがある。' + $(if ($HumanDoneCategories.Count -gt 0) { '「分類項目だけ」＝人が付ける分類項目はあるが、控えにない。' } else { '' }) + '上の数のボタンと組み合わせて絞り込めます。</span>')
             continue
         }
         if ($isMain) {
@@ -4388,8 +4412,16 @@ else {
                     if (Test-OutlookDisconnected $_) { throw }
                     $er = New-Row
                     try { $er.受信日時 = ([datetime]$mail.ReceivedTime).ToString('yyyy/MM/dd HH:mm'); $er.差出人 = [string]$mail.SenderName; $er.件名 = [string]$mail.Subject } catch { }
-                    $er.判定 = 'エラー'; $er.理由 = "確認中にエラー：$($_.Exception.Message)"
-                    $rows.Add($er)
+                    $er.判定 = 'エラー'; $er.理由 = "確認中にエラー：$(Get-ErrorText $_)"
+                    if ($Compare) {
+                        # 照合・未処理チェック：エラーになったメールも、一覧に出す（請求書かどうかを、ツールが確かめられなかったメール）
+                        try { $er.EntryID = [string]$mail.EntryID } catch { }
+                        try { $er.MessageId = [string](Get-MessageId $mail) } catch { }
+                        try { $ep2 = $mail.Parent; $er.フォルダ = [string]$ep2.FolderPath; $er.StoreID = [string]$ep2.StoreID } catch { }
+                        try { $er.分類項目 = (@(Get-CategoryList ([string]$mail.Categories)) -join ', ') } catch { }
+                        $allRows.Add($er)
+                    }
+                    else { $rows.Add($er) }
                 }
                 finally {
                     try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($mail) } catch { }
@@ -4447,6 +4479,7 @@ else {
                 if ([string]$row.件名 -ne [string]$h.Subject -or [string]$row.受信日時 -ne $h.Received.ToString('yyyy/MM/dd HH:mm')) { $row.照合 += '（件名か受信日時が控えと違う）' }
             }
             elseif ($isPicked) { $row.照合 = 'ツールだけ（人は未処理）' }
+            elseif ([string]$row.判定 -eq 'エラー') { $row.照合 = '確認中にエラー' }
             else { continue }
             $out.Add($row)
         }
@@ -4710,6 +4743,7 @@ else {
                     elseif ($sv -eq 'リンク・見当たらない') { $state = '保存もれ？（リンク）' }
                     else { $state = '処理済み' }
                 }
+                elseif ($jud -eq 'エラー') { $state = '確認できない'; $row.保存先のファイル = '' }
                 elseif ([string]$row.照合 -notlike 'ツールだけ*') { $state = '対応不要らしい' }
                 else {
                     # 見る順：高＝請求書と判断、中＝請求書かもしれない、低＝たぶん不要
@@ -4739,6 +4773,7 @@ else {
                 elseif ($jud -eq '要確認') { $mt = '請求書かもしれない' }
                 elseif ($jud -eq '手作業で確認') { $mt = '中を確認できない（ZIP など）' }
                 elseif ($jud -eq '対象外') { $mt = '請求書ではなさそう' }
+                elseif ($jud -eq 'エラー') { $mt = 'ツールが中を確かめられなかった' }
                 elseif ($jud) { $mt = $jud }
                 $row.見立て = $mt
             }
@@ -4758,9 +4793,15 @@ else {
             $wTodo = @($out | Where-Object { [string]$_.確認 -eq '未処理（請求書）' -and $_.EntryID -and $_.CopyFolderName })
             $wOk = 0; $wNg = 0
             $wCopyNote = ''
-            if (-not $wAuto) { $wCopyNote = 'メールのコピーは、しない設定です。' }
+            if ($fatal) { $wCopyNote = '途中で止まったため、メールのコピーはしていません。' }
+            elseif (-not $wAuto) { $wCopyNote = 'メールのコピーは、しない設定です。' }
             elseif ($wTodo.Count -eq 0) { $wCopyNote = 'コピーするメールは、ありませんでした。' }
-            elseif ($fatal) { $wCopyNote = '途中で止まったため、メールのコピーはしていません。' }
+            elseif ($human.Count -eq 0) {
+                # 人の控えのフォルダから 1 通も読めないと、人が処理したメールまで「未処理」に見える。まちがって大量にコピーしないよう、止める
+                $wCopyNote = '人の控えのフォルダから、メールを 1 通も読めなかったため、メールのコピーはしていません（設定の Check の Folder を確認してください）。'
+                Write-Host ''
+                Write-Host $wCopyNote -ForegroundColor Red
+            }
             else {
                 # コピー先の、本当の場所（Outlook での場所）を調べて、見せる
                 $wPlace = ''; $wPlaceNote = ''
@@ -4806,17 +4847,28 @@ else {
                     $wRoot = $null; $wRootErr = 'コピー先のフォルダを開けません'
                     try { $wRoot = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $true } catch { $wRoot = $null }
                     $wi = 0
+                    $wDoneNow = @{}; $wDup = @{}
                     foreach ($row in $wTodo) {
                         $wi++
                         Write-Progress -Activity 'メールをコピー中' -Status "$wi / $($wTodo.Count)" -PercentComplete (100 * $wi / $wTodo.Count)
+                        $tmpCopy = $null; $copyItem = $null
                         try {
                             if (-not $wRoot) { throw $wRootErr }
+                            # 同じメール（同じ識別番号）を、この回にもうコピーしていたら、もう一度はコピーしない
+                            if ($row.MessageId -and $wDoneNow.ContainsKey([string]$row.MessageId)) {
+                                $row.確認 = 'コピーした'
+                                $row.コピー先 = [string]$wDoneNow[[string]$row.MessageId]
+                                $row.理由 = '同じメールが 2 か所にあるため、コピーは 1 回だけにしました　／　' + [string]$row.理由
+                                $wDup[[string]$row.EntryID] = $true
+                                continue
+                            }
                             if ($row.StoreID) { $mail = $ns.GetItemFromID($row.EntryID, $row.StoreID) } else { $mail = $ns.GetItemFromID($row.EntryID) }
                             $dest = $null
                             try { $dest = $wRoot.Folders.Item($row.CopyFolderName) } catch { }
                             if (-not $dest) { $dest = $wRoot.Folders.Add($row.CopyFolderName) }
                             $tmpCopy  = $mail.Copy()
                             $copyItem = $tmpCopy.Move($dest)
+                            $tmpCopy  = $null      # ここまで来れば、作りかけのコピーは残っていない
                             # コピーに付いてきた分類項目（人が元のメールに付けた「コピー済み」のしるしなど）を、コピーから外す
                             #   未処理チェックは、コピーにも元のメールにも、分類項目を付けない
                             try { [void](Remove-MailTags $copyItem $TagDropNames) } catch { }
@@ -4824,11 +4876,18 @@ else {
                             $row.コピー先 = $copyLabel + '\' + [string]$row.CopyFolderName
                             # Outlook が答える、コピーの本当の場所
                             try { $wReal = ([string]$copyItem.Parent.FolderPath).TrimStart([char]92); if ($wReal) { $row.コピー先 = $wReal } } catch { }
-                            if ($row.MessageId) { $copied[[string]$row.MessageId] = [string]$row.CopyFolderName }
+                            if ($row.MessageId) { $copied[[string]$row.MessageId] = [string]$row.CopyFolderName; $wDoneNow[[string]$row.MessageId] = [string]$row.コピー先 }
                             $wOk++
                         } catch {
+                            $wErrText = Get-ErrorText $_
+                            # コピー先へ移す前に失敗したときは、元のフォルダに、作りかけのコピー（ツールが今作ったもの）が残る。それを片付ける
+                            $wLeft = ''
+                            if ($tmpCopy) {
+                                try { $tmpCopy.Delete(); $wLeft = '（作りかけのコピーは、削除済みアイテムへ移しました）' }
+                                catch { $wLeft = '（元のフォルダに、作りかけのコピーが 1 通残っているかもしれません）' }
+                            }
                             $row.確認 = 'コピー失敗'
-                            $row.理由 = 'コピーできませんでした：' + [string]$_.Exception.Message + '　／　' + [string]$row.理由
+                            $row.理由 = 'コピーできませんでした：' + $wErrText + $wLeft + '　／　' + [string]$row.理由
                             $wNg++
                         }
                     }
@@ -4849,6 +4908,7 @@ else {
                     $wSeenCount = 0
                     foreach ($row in $wTodo) {
                         if ([string]$row.確認 -ne 'コピーした') { continue }
+                        if ($wDup.ContainsKey([string]$row.EntryID)) { continue }
                         if ($row.MessageId -and $wFound.ContainsKey([string]$row.MessageId)) { $wSeenCount++ }
                         else {
                             $row.確認 = 'コピー失敗'
@@ -4858,6 +4918,7 @@ else {
                     }
                     if ($wOk -gt 0) { $wCopyNote = "メール $wOk 件を、コピー先（$wPlace\○月分）へコピーしました（コピーのあと、コピー先を読み直して、$wSeenCount 件があることを確かめました）。" }
                     else { $wCopyNote = 'コピーできたメールは、ありません。' }
+                    if ($wDup.Count -gt 0) { $wCopyNote += "同じメールが 2 通あったもの（$($wDup.Count) 件）は、1 回だけコピーしました。" }
                     if ($wNg -gt 0) { $wCopyNote += "コピーできなかったメールが $wNg 件あります。" }
                 }
                 }
@@ -4868,7 +4929,8 @@ else {
             $wRest = @($wSorted | Where-Object { [string]$_.確認 -eq '未処理（請求書）' })
             $wLink = @($wSorted | Where-Object { [string]$_.確認 -eq '未処理（リンク）' })
             $wPrev = @($wSorted | Where-Object { [string]$_.確認 -eq 'ツールがコピー済み' })
-            $wHot  = @($wSorted | Where-Object { $wc = [string]$_.確認; $wc.StartsWith('未処理') -or $wc -eq 'コピーした' -or $wc -eq 'コピー失敗' })
+            $wErr  = @($wSorted | Where-Object { [string]$_.確認 -eq '確認できない' })
+            $wHot  = @($wSorted | Where-Object { $wc = [string]$_.確認; $wc.StartsWith('未処理') -or $wc -eq 'コピーした' -or $wc -eq 'コピー失敗' -or $wc -eq '確認できない' })
             $wCopy = @($wSorted | Where-Object { [string]$_.確認 -eq 'コピーもれ？' })
             $wSave = @($wSorted | Where-Object { [string]$_.確認 -eq '保存もれ？' })
             $wSaveLink = @($wSorted | Where-Object { [string]$_.確認 -eq '保存もれ？（リンク）' })
@@ -4879,6 +4941,7 @@ else {
             $wHotCols = @('確認', '受信日時', '差出人', '件名', '添付ファイル', 'コピー先', '理由')
             $wHotTitle = "人の確認が必要なメール：$($wHot.Count) 件（今回コピーした $($wNew.Count) 件"
             if ($wFail.Count -gt 0) { $wHotTitle += "／コピーできなかった $($wFail.Count) 件" }
+            if ($wErr.Count -gt 0) { $wHotTitle += "／ツールが確かめられなかった $($wErr.Count) 件" }
             if ($wRest.Count -gt 0) { $wHotTitle += "／まだコピーしていない請求書 $($wRest.Count) 件" }
             $wHotTitle += "／リンクの請求書 $($wLink.Count) 件）"
             $wBoxes = @()
@@ -4892,7 +4955,7 @@ else {
             if ($wCopy.Count -gt 0) {
                 $wBoxes += [pscustomobject]@{
                     Title = "コピーもれかもしれないメール：$($wCopy.Count) 件"
-                    Lead  = '元のメールに、人が付ける分類項目（' + ($HumanDoneCategories -join '、') + '）は付いているが、人の控えのフォルダにコピーが見当たらないメールです（保存先に PDF はあるのに、控えにコピーがないメールも、ここに出ます）。'
+                    Lead  = '保存先に PDF はあるのに、人の控えのフォルダに、メールのコピーが見当たらないメールです。' + $(if ($HumanDoneCategories.Count -gt 0) { '人が付ける分類項目（' + ($HumanDoneCategories -join '、') + '）は付いているのに、控えにコピーがないメールも、ここに出ます。' } else { '' })
                     Kind  = 'amber'; Rows = $wCopy; Cols = @('確認', '受信日時', '差出人', '件名', '分類項目', '添付ファイル', '保存先のファイル'); Fold = $false
                 }
             }
@@ -4919,26 +4982,33 @@ else {
             }
             $htmlPath = Join-Path $logDir ("未処理チェック_$stamp.html")
             $csvPath  = Join-Path $logDir ("未処理チェック_$stamp.csv")
-            $wNote = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメール $count 件を調べました。" + $wCopyNote +
-                'PDF の保存、分類項目やフラグの変更は、していません。元のメールは変えていません。' +
-                "人の確認が必要なメールは $($wHot.Count) 件（いちばん上の赤い表。今回コピーした $($wNew.Count) 件、リンクの請求書 $($wLink.Count) 件" + $(if ($wRest.Count -gt 0) { "、まだコピーしていない請求書 $($wRest.Count) 件" } else { '' }) + $(if ($wFail.Count -gt 0) { "、コピーできなかった $($wFail.Count) 件" } else { '' }) + "）。" +
-                'コピーしたメールは、中身を確認して、PDF を保存してください。リンクの請求書は、ツールではコピーしません。' +
-                "コピーもれかもしれないメール $($wCopy.Count) 件、保存もれかもしれないメール $($wSave.Count) 件（リンクの請求書は $($wSaveLink.Count) 件）、請求書かもしれないメール $($wChk.Count) 件。" +
-                "人が処理済みで問題が見当たらないメールは $($wDone.Count) 件、対応不要らしいメールは $($wNo.Count) 件です。" +
-                "「人が処理済み」かどうかは、人の控えのフォルダに同じメールがあるかどうかで見ています。"
-            if ($scRoot) { $wNote += "保存もれは、保存先のフォルダ（$scRoot）と突き合わせて調べました。" }
-            else { $wNote += '保存先のフォルダの場所がわからないので、保存もれは調べていません（調べるときは、system\config.json の "Check" の "StorageFolder" に場所を書いてください）。' }
-            if (@($wIgnore).Count -gt 0) { $wNote += "請求書ではないとわかったメールは、Outlook で分類項目「$($wIgnore -join '」「')」を付けると、次から上の表に出なくなります（$($wIgn.Count) 件）。" }
-            if ($fatal) { $wNote = "$fatal ここまでの分です。" + $wNote }
+            # 上の説明（1 行目が見出し、2 行目からは箇条書き）
+            $wLines = @()
+            $wLines += "$($since.ToString('yyyy/MM/dd')) 以降に受信したメール $count 件を調べました。" + $wCopyNote
+            $wLines += "人の確認が必要なメールは $($wHot.Count) 件です（いちばん上の赤い表）：今回コピーした $($wNew.Count) 件、リンクの請求書 $($wLink.Count) 件" + $(if ($wRest.Count -gt 0) { "、まだコピーしていない請求書 $($wRest.Count) 件" } else { '' }) + $(if ($wFail.Count -gt 0) { "、コピーできなかった $($wFail.Count) 件" } else { '' }) + $(if ($wErr.Count -gt 0) { "、ツールが確かめられなかった $($wErr.Count) 件" } else { '' }) + '。'
+            $wLines += 'コピーしたメールは、中身を確認して、PDF を保存してください。リンクの請求書は、ツールではコピーしません。'
+            $wLines += "そのほか：コピーもれかもしれない $($wCopy.Count) 件／保存もれかもしれない $($wSave.Count) 件（リンクの請求書は $($wSaveLink.Count) 件）／請求書かもしれない $($wChk.Count) 件" + $(if ($wPrev.Count -gt 0) { "／前にツールがコピーした $($wPrev.Count) 件" } else { '' }) + '。'
+            $wLines += "問題が見当たらないメール：人が処理済み $($wDone.Count) 件、対応不要らしい $($wNo.Count) 件。「人が処理済み」かどうかは、人の控えのフォルダに同じメールがあるかどうかで見ています。"
+            $wLines += 'ツールは、PDF の保存、分類項目やフラグの変更をしていません。元のメールは変えていません。'
+            if ($scRoot) { $wLines += "保存もれは、保存先のフォルダ（$scRoot）と突き合わせて調べました。" }
+            else { $wLines += '保存先のフォルダの場所がわからないので、保存もれは調べていません（調べるときは、system\config.json の "Check" の "StorageFolder" に場所を書いてください）。' }
+            if (@($wIgnore).Count -gt 0) { $wLines += "請求書ではないとわかったメールは、人が Outlook で分類項目「$($wIgnore -join '」「')」を付けると、次から上の表に出なくなります（今は $($wIgn.Count) 件。ツールは付けません）。" }
+            if ($fatal) { $wLines[0] = "※ $fatal 最後まで調べられていません。ここまでの分です。" + $wLines[0] }
+            $wNote = ($wLines -join "`n")
             Write-Report $wSorted $htmlPath $csvPath '未処理チェック：人の確認が必要な請求メール' $wNote @('確認', '人の処理', '見立て', '受信日時', '差出人', '件名', '添付ファイル', '理由', '保存先のファイル', 'フォルダ', '分類項目') $wHot $wHotTitle $wHotCols $wBoxes @('コピー先', '判定', '請求日', '優先度', '保存', 'フラグ', '照合', '控えの分類項目')
             Write-Host ''
             Write-Host '================ 未処理チェック ================'
+            if ($fatal) {
+                Write-Host "※ $fatal" -ForegroundColor Red
+                Write-Host '※ 最後まで調べられていません。下の数は、止まるまでの分です。Outlook を開き直して、もう一度実行してください。' -ForegroundColor Red
+            }
             Write-Host "調べたメール                     : $count 件（$($since.ToString('yyyy/MM/dd')) 以降）"
             Write-Host "人が処理済み（問題なし）         : $($wDone.Count) 件" -ForegroundColor Green
             Write-Host ''
             Write-Host '---- 人の確認が必要なメール ----'
             Write-Host "  今回コピーした                 : $($wNew.Count) 件（中身を確認して、PDF を保存してください）" -ForegroundColor $(if ($wNew.Count) { 'Cyan' } else { 'Gray' })
             if ($wFail.Count -gt 0) { Write-Host "  コピーできなかった             : $($wFail.Count) 件" -ForegroundColor Red }
+            if ($wErr.Count -gt 0) { Write-Host "  確認できない（エラー）         : $($wErr.Count) 件（ツールが中を確かめられなかったメール。開いて見てください）" -ForegroundColor Red }
             if ($wRest.Count -gt 0) { Write-Host "  未処理（請求書。コピーしていない） : $($wRest.Count) 件" -ForegroundColor Red }
             Write-Host "  未処理（リンクの請求書）       : $($wLink.Count) 件（ツールではコピーしません）" -ForegroundColor $(if ($wLink.Count) { 'Red' } else { 'Gray' })
             Write-Host "  コピーもれ？                   : $($wCopy.Count) 件" -ForegroundColor $(if ($wCopy.Count) { 'Yellow' } else { 'Gray' })
@@ -4954,7 +5024,7 @@ else {
             if ($wPrev.Count -gt 0) { Write-Host "前にツールがコピーした           : $($wPrev.Count) 件（人の控えには、まだありません）" }
             if ($wIgn.Count -gt 0) { Write-Host "確認済み（人が分類項目を付けた） : $($wIgn.Count) 件" }
             if ($wCopyNote) { Write-Host ''; Write-Host $wCopyNote -ForegroundColor Cyan }
-            $wLeft = @($wFail) + @($wRest) + @($wLink)
+            $wLeft = @($wFail) + @($wErr) + @($wRest) + @($wLink)
             if ($wLeft.Count -gt 0) {
                 Write-Host ''
                 Write-Host '---- 人がまだ処理していない、請求書のメール（コピーしていないもの） ----' -ForegroundColor Red
