@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-13'
+$ToolVersion = '2026-12-25-14'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -2346,6 +2346,13 @@ button{cursor:pointer}
 .ltools label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
 .hid{margin:6px 0 0;font-size:12px;color:#3b4454}
 .hid button{border:0;background:none;padding:0;margin-left:6px;color:#1a4fb0;text-decoration:underline}
+.bulk{margin:7px 0 0;font-size:12px;color:#3b4454;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.bulk button{padding:3px 10px;border:1px solid #cfd5de;border-radius:6px;background:#fff;font-size:12px;color:#1c2330}
+.bulk button:hover{background:#eef3fb}
+.bulk button.go{background:#1f7a3d;border-color:#1f7a3d;color:#fff;font-weight:700}
+.bulk button.go:hover{background:#19652f}
+.bulk.ask{padding:6px 8px;border:1px solid #e3c46a;border-radius:6px;background:#fff8e1}
+.bulk .undo{border:0;background:none;padding:0;color:#1a4fb0;text-decoration:underline}
 .pbtn{margin-left:auto;padding:2px 8px;border:1px solid #cfd5de;border-radius:6px;background:#fff;font-size:12px;font-weight:400;color:#3b4454;white-space:nowrap}
 .pbtn:hover{background:#eef3fb}
 .sidetop{display:flex;margin:0 2px 6px}
@@ -2500,6 +2507,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
         <label>並び替え <select id="sort"><option value="rank">優先度順</option><option value="new">受信日時（新しい順）</option><option value="old">受信日時（古い順）</option><option value="from">差出人順</option></select></label>
         <label><input type="checkbox" id="hide" checked> 確認済みを非表示</label>
       </div>
+      <div class="bulk" id="bulk" hidden></div>
       <p class="hid" id="hidnote" hidden></p>
       <p class="other" id="other" hidden></p>
     </div>
@@ -2553,9 +2561,16 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     if (changed) { window.localStorage.setItem(LS, JSON.stringify(done)); }
   } catch (e) { done = {}; lsOk = false; }
   function isDone(r) { return !!done[r.key]; }
+  function saveDone() { try { window.localStorage.setItem(LS, JSON.stringify(done)); } catch (e) { lsOk = false; } }
   function setDone(r, on) {
     if (on) { done[r.key] = Date.now(); } else { delete done[r.key]; }
-    try { window.localStorage.setItem(LS, JSON.stringify(done)); } catch (e) { lsOk = false; }
+    saveDone();
+  }
+  // まとめて付ける・外す（保存は 1 回だけ）
+  function setDoneMany(list, on) {
+    var now = Date.now();
+    list.forEach(function (r) { if (on) { done[r.key] = now; } else { delete done[r.key]; } });
+    saveDone();
   }
 
   // ---- 画面の設定（パネルを出す・かくす、確認したメールをかくす）。ブラウザーに覚えさせる
@@ -2566,6 +2581,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   function setPanel(cls, off) { ui[cls] = !!off; if (off) { document.body.classList.add(cls); } else { document.body.classList.remove(cls); } saveUi(); }
   var prefHide = (ui.hide !== false);   // 確認したメールは、はじめはかくす
   var view = 'g:todo', query = '', sortBy = 'rank', hideDone = prefHide, sel = -1, shown = [];
+  var bulkAsk = null, bulkLast = null;   // 一括の確認待ち（どの一覧の何件か）／直前の一括（元に戻す用）
   function $(id) { return document.getElementById(id); }
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) { e.className = cls; } if (text != null) { e.textContent = text; } return e; }
   function inView(r, v) {
@@ -2651,6 +2667,50 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     else if (sortBy === 'from') { out.sort(function (a, b) { var c = String(a.from).localeCompare(String(b.from), 'ja'); return c !== 0 ? c : (a.dt < b.dt ? 1 : a.dt > b.dt ? -1 : a.i - b.i); }); }
     return out;
   }
+  // ---- 一括で確認済みにする／解除する（今の一覧に表示中のメールだけ）
+  function bulkTargets(on) { return shown.filter(function (r) { return on ? !isDone(r) : isDone(r); }); }
+  function bulkKey(on, q, n) { return (on ? '1' : '0') + '\n' + view + '\n' + q + '\n' + n; }
+  function renderBulk(q) {
+    var box = $('bulk'), info = viewInfo(view), yet = bulkTargets(true), fin = bulkTargets(false);
+    box.textContent = ''; box.hidden = true; box.className = 'bulk';
+    var on = yet.length > 0, list = on ? yet : (hideDone ? [] : fin), n = list.length;   // 解除は、確認済みを表示しているときだけ
+    if (bulkAsk && n > 0 && bulkAsk === bulkKey(on, q, n)) {
+      box.className = 'bulk ask';
+      box.appendChild(el('span', null, '「' + info.title + '」' + (q ? 'の検索結果 ' : 'に表示中の') + (on ? '未確認メール ' : '確認済みメール ') + n + ' 件' + (on ? 'を、確認済みにします。' : 'の確認済みを解除します。') + 'よろしいですか？'));
+      var go = el('button', 'go', '実行'); go.type = 'button'; go.id = 'bulkGo'; go.onclick = function () { runBulk(on, q); };
+      var no = el('button', null, 'キャンセル'); no.type = 'button'; no.id = 'bulkNo'; no.onclick = function () { bulkAsk = null; renderList(); };
+      box.appendChild(go); box.appendChild(no); box.hidden = false;
+      return;
+    }
+    bulkAsk = null;
+    if (n > 0) {
+      var b = el('button', null, on ? '一括で確認済みにする（' + n + ' 件）' : '確認済みを一括解除（' + n + ' 件）'); b.type = 'button'; b.id = 'bulkBtn';
+      b.title = on ? 'この一覧に表示中の未確認メールを、まとめて確認済みにします（実行前に確認があります）' : 'この一覧に表示中の確認済みメールを、まとめて未確認に戻します（実行前に確認があります）';
+      b.onclick = function () { bulkLast = null; bulkAsk = bulkKey(on, q, n); renderList(); };
+      box.appendChild(b); box.hidden = false;
+    }
+    if (bulkLast && bulkLast.view === view) {
+      box.appendChild(el('span', null, bulkLast.rows.length + ' 件' + (bulkLast.on ? 'を確認済みにしました。' : 'の確認済みを解除しました。')));
+      var u = el('button', 'undo', '元に戻す'); u.type = 'button'; u.id = 'bulkUndo'; u.onclick = undoBulk;
+      box.appendChild(u); box.hidden = false;
+    }
+  }
+  function runBulk(on, q) {
+    var list = (!on && hideDone) ? [] : bulkTargets(on);
+    bulkAsk = null;
+    if (list.length === 0) { renderList(); return; }
+    setDoneMany(list, on);
+    bulkLast = { view: view, on: on, rows: list };
+    sel = -1;
+    refresh();
+    $('items').scrollTop = 0;
+  }
+  function undoBulk() {
+    if (!bulkLast) { return; }
+    setDoneMany(bulkLast.rows, !bulkLast.on);
+    bulkLast = null; bulkAsk = null;
+    refresh();
+  }
   function shortDate(dt) { var m = /^\d{4}\/(\d\d\/\d\d \d\d:\d\d)$/.exec(String(dt)); return m ? m[1] : String(dt); }
   function renderList() {
     var info = viewInfo(view), box = $('items'), q = norm(query).trim();
@@ -2666,6 +2726,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
       var hb = el('button', null, '表示'); hb.type = 'button'; hb.onclick = function () { hideDone = false; renderList(); if (sel >= 0) { renderDetail(); } };
       hn.appendChild(hb); hn.hidden = false;
     }
+    renderBulk(q);
     var other = $('other'); other.textContent = ''; other.hidden = true;
     if (q && view !== 'all') {
       var n = 0; for (var i = 0; i < rows.length; i++) { if (rows[i].text.indexOf(q) >= 0) { n++; } }
@@ -2765,6 +2826,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
       'メールを選択すると、右側に対応内容と判定理由が表示されます。',
       '「Outlook でメールを開く」で、該当メールが開きます（初回のみ「リンクを使えるようにする.bat」の実行が必要です）。',
       '対応が完了したら「確認済みにして次へ」を押します。次の未確認メールに進み、分類内がすべて完了するとホームに戻ります。',
+      '分類内のメールをまとめて確認済みにする場合は、その分類を開き、一覧上部の「一括で確認済みにする」を押します（表示中のメールが対象です。直後であれば「元に戻す」で取り消せます）。',
       '確認済みのメールは、次回以降も一覧では非表示になります。一覧上部の「表示」で、いつでも再表示できます。',
       '確認済みの記録は、この PC のこの画面内にのみ保存されます。Outlook のメールは変更されません。誤って押した場合は、もう一度押すと解除されます。',
       '分類パネル・一覧パネルは「◀ 閉じる」で閉じられます。画面左端の「＋分類を表示」「＋一覧を表示」で再表示できます。',
@@ -2797,7 +2859,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   // その分類を開いて、まだ見ていない、いちばん上のメールをえらぶ
   function startStep(v) {
     view = v; sel = -1; query = ''; $('q').value = ''; $('sbox').className = 'search';
-    hideDone = prefHide;
+    hideDone = prefHide; bulkAsk = null; bulkLast = null;
     shown = compute();
     if (shown.length === 0 && hideDone) { hideDone = false; $('hide').checked = false; shown = compute(); }   // 全部確認ずみの分類を、もう一度見るとき
     var pick = -1, k;
@@ -2854,7 +2916,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
 
   // ---- 動き
   function refresh() { renderSide(); renderProg(); renderList(); renderDetail(); }
-  function setView(v) { view = v; sel = -1; hideDone = prefHide; if (document.body.classList.contains('nolist')) { setPanel('nolist', false); } refresh(); $('items').scrollTop = 0; }
+  function setView(v) { view = v; sel = -1; hideDone = prefHide; bulkAsk = null; bulkLast = null; if (document.body.classList.contains('nolist')) { setPanel('nolist', false); } refresh(); $('items').scrollTop = 0; }
   function select(i, narrowOpen) {
     var wasHome = sel < 0;
     sel = i;
@@ -2873,6 +2935,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   }
   function doneAndNext(r) {
     if (isDone(r)) { toggleDone(r); return; }
+    bulkAsk = null; bulkLast = null;
     var pos = -1, k, next = -1;
     for (k = 0; k < shown.length; k++) { if (shown[k].i === r.i) { pos = k; break; } }
     setDone(r, true);
@@ -2883,6 +2946,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     else { sel = -1; document.body.classList.add('showd'); refresh(); }   // この分類は終わり。はじめの画面（やること）へ
   }
   function toggleDone(r) {
+    bulkAsk = null; bulkLast = null;
     setDone(r, !isDone(r));
     var top = $('items').scrollTop;
     renderSide(); renderProg(); renderList(); renderDetail();
