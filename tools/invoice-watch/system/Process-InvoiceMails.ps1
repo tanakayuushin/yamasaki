@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-02'
+$ToolVersion = '2026-12-25-03'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -4173,7 +4173,7 @@ else {
     # =======================================================================
     # 通常：過去のメールを判定し、予定の一覧を見せてから、コピー・格納・分類を行う
     # =======================================================================
-    if (-not $Compare) {
+    if (-not $Compare -or $Watch) {
     # コピー先のある場所。CopyMailbox が空なら、調べるメールボックスと同じ。
     # テスト用の Outlook データファイル（このPCだけにあるもの）の名前を入れると、そこへコピーする
     $copyMailbox = [string]$Olk.CopyMailbox
@@ -4199,6 +4199,8 @@ else {
     $copyLabel = [string]$Olk.CopyRoot
     if ([string]$Olk.CopyMailbox) { $copyLabel = $copyMailbox + '\' + [string]$Olk.CopyRoot }
 
+    }
+    if (-not $Compare) {
     $storageRoot  = Resolve-LocalPath ([string]$Sto.Root)
     # 格納先の確認。絶対パスで指定されたフォルダは勝手に作らない（空白の全角・半角の違いだけなら、実際にあるフォルダを使う）
     if (-not (Test-Path -LiteralPath $storageRoot -PathType Container)) {
@@ -4706,6 +4708,7 @@ else {
                     else { $row.保存先のファイル = '' }
                 }
                 $row.確認 = $state
+                $row.コピー先 = ''   # コピー先は、ツールがコピーしたメールにだけ書く
                 # ツールの見立て（一覧に出す言葉）
                 $mt = ''
                 if ($jud -eq '処理する') { if ($row.NoticeOnly) { $mt = 'お知らせ（カードの支払いなど）' } elseif ($row.BySubject) { $mt = '請求書（件名で判断）' } else { $mt = '請求書（添付）' } }
@@ -4736,8 +4739,31 @@ else {
             elseif ($wTodo.Count -eq 0) { $wCopyNote = 'コピーするメールは、ありませんでした。' }
             elseif ($fatal) { $wCopyNote = '途中で止まったため、メールのコピーはしていません。' }
             else {
+                # コピー先の、本当の場所（Outlook での場所）を調べて、見せる
+                $wPlace = ''; $wPlaceNote = ''
+                try {
+                    $wSeen = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $false
+                    if ($wSeen) { $wPlace = ([string]$wSeen.FolderPath).TrimStart([char]92) }
+                    else {
+                        $wStore = $null
+                        if ([string]::IsNullOrWhiteSpace($copyMailbox)) { $wStore = $ns.GetDefaultFolder(6).Parent } else { $wStore = $ns.Folders.Item($copyMailbox) }
+                        $wPlace = ([string]$wStore.FolderPath).TrimStart([char]92) + '\' + [string]$Olk.CopyRoot
+                        $wPlaceNote = '（このフォルダは、まだありません。コピーするときに作ります）'
+                    }
+                } catch { $wPlace = $copyLabel }
+                if (-not $wPlace) { $wPlace = $copyLabel }
+                # 念のため：設定のコピー先（CopyMailbox）と違う場所なら、コピーしない（フォルダも作らない）
+                $wPlaceOk = $true
+                if ([string]$Olk.CopyMailbox -and -not $wPlace.StartsWith(([string]$copyMailbox + '\'), [StringComparison]::OrdinalIgnoreCase)) { $wPlaceOk = $false }
+                if (-not $wPlaceOk) {
+                    $wCopyNote = "コピー先が、設定の場所（$copyMailbox）と違うため、メールのコピーはしていません（$wPlace）。"
+                    Write-Host ''
+                    Write-Host $wCopyNote -ForegroundColor Red
+                } else {
                 Write-Host ''
-                Write-Host "人がまだ処理していない、請求書のメール $($wTodo.Count) 件を、コピー先（$copyLabel\○月分）へコピーします。" -ForegroundColor Cyan
+                Write-Host "人がまだ処理していない、請求書のメール $($wTodo.Count) 件を、コピーします。" -ForegroundColor Cyan
+                Write-Host "コピー先 : $wPlace\○月分 $wPlaceNote" -ForegroundColor Cyan
+                if (-not [string]$Olk.CopyMailbox) { Write-Host '  ※ コピー先は、ふだんのメールボックスの中です（設定の "CopyMailbox" が空のため）。' -ForegroundColor Yellow }
                 Write-Host '（PDF は保存しません。元のメールは変えません。リンクの請求書と、要確認のメールは、コピーしません）'
                 $wShown = 0
                 foreach ($wr in $wTodo) {
@@ -4754,14 +4780,14 @@ else {
                 }
                 if (-not $wGo) { $wCopyNote = 'メールのコピーは、していません（yes と入力されなかったため）。' }
                 else {
-                    $wRoot = $null
+                    $wRoot = $null; $wRootErr = 'コピー先のフォルダを開けません'
                     try { $wRoot = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $true } catch { $wRoot = $null }
                     $wi = 0
                     foreach ($row in $wTodo) {
                         $wi++
                         Write-Progress -Activity 'メールをコピー中' -Status "$wi / $($wTodo.Count)" -PercentComplete (100 * $wi / $wTodo.Count)
                         try {
-                            if (-not $wRoot) { throw 'コピー先のフォルダを開けません' }
+                            if (-not $wRoot) { throw $wRootErr }
                             if ($row.StoreID) { $mail = $ns.GetItemFromID($row.EntryID, $row.StoreID) } else { $mail = $ns.GetItemFromID($row.EntryID) }
                             $dest = $null
                             try { $dest = $wRoot.Folders.Item($row.CopyFolderName) } catch { }
@@ -4772,6 +4798,8 @@ else {
                             foreach ($dc in $CopyDropCategories) { try { [void](Remove-MailCategory $copyItem ([string]$dc)) } catch { } }
                             $row.確認 = 'コピーした'
                             $row.コピー先 = $copyLabel + '\' + [string]$row.CopyFolderName
+                            # Outlook が答える、コピーの本当の場所
+                            try { $wReal = ([string]$copyItem.Parent.FolderPath).TrimStart([char]92); if ($wReal) { $row.コピー先 = $wReal } } catch { }
                             if ($row.MessageId) { $copied[[string]$row.MessageId] = [string]$row.CopyFolderName }
                             $wOk++
                         } catch {
@@ -4781,8 +4809,33 @@ else {
                         }
                     }
                     Write-Progress -Activity 'メールをコピー中' -Completed
-                    $wCopyNote = "メール $wOk 件を、コピー先（$copyLabel\○月分）へコピーしました。"
+                    # コピーしたメールが、本当にコピー先にあるかを、コピー先を読み直して確かめる
+                    $wFound = @{}
+                    try {
+                        if ($wRoot) {
+                            $wcf = "[ReceivedTime] >= '" + $since.AddDays(-1).ToString('g') + "'"
+                            foreach ($folder in (Get-AllFolders $wRoot $true)) {
+                                foreach ($ci in $folder.Items.Restrict($wcf)) {
+                                    try { if ($ci.Class -eq 43) { $wFound[(Get-MessageId $ci)] = $true } }
+                                    finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
+                                }
+                            }
+                        }
+                    } catch { }
+                    $wSeenCount = 0
+                    foreach ($row in $wTodo) {
+                        if ([string]$row.確認 -ne 'コピーした') { continue }
+                        if ($row.MessageId -and $wFound.ContainsKey([string]$row.MessageId)) { $wSeenCount++ }
+                        else {
+                            $row.確認 = 'コピー失敗'
+                            $row.理由 = 'コピーしたはずのメールが、コピー先を読み直しても見当たりません　／　' + [string]$row.理由
+                            $wOk--; $wNg++
+                        }
+                    }
+                    if ($wOk -gt 0) { $wCopyNote = "メール $wOk 件を、コピー先（$wPlace\○月分）へコピーしました（コピーのあと、コピー先を読み直して、$wSeenCount 件があることを確かめました）。" }
+                    else { $wCopyNote = 'コピーできたメールは、ありません。' }
                     if ($wNg -gt 0) { $wCopyNote += "コピーできなかったメールが $wNg 件あります。" }
+                }
                 }
             }
             $wSorted = @($out | Sort-Object @{ Expression = { Get-ValueRank '確認' ([string]$_.確認) } }, @{ Expression = { $_.受信日時 }; Descending = $true })
