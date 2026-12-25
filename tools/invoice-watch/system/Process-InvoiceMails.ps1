@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-09'
+$ToolVersion = '2026-12-25-10'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -2732,6 +2732,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   function startStep(v) {
     view = v; sel = -1; query = ''; $('q').value = ''; $('sbox').className = 'search';
     shown = compute();
+    if (shown.length === 0 && hideDone) { hideDone = false; $('hide').checked = false; shown = compute(); }   // 全部確認ずみの分類を、もう一度見るとき
     var pick = -1, k;
     for (k = 0; k < shown.length; k++) { if (!isDone(shown[k])) { pick = shown[k].i; break; } }
     if (pick < 0 && shown.length > 0) { pick = shown[0].i; }
@@ -5476,7 +5477,7 @@ else {
             }
             # ---- メールのコピー（Watch.AutoCopy）----
             #   人がまだ処理していない、請求書の添付があるメール（確認が「未処理（請求書）」）を、コピー先の「○月分」へコピーする
-            #   PDF は保存しない。元のメールは変えない。リンクの請求書・要確認のメールは、コピーしない
+            #   PDF は保存しない。元のメールは変えない。リンクの請求書・要確認のメールは、下で、それぞれのフォルダへコピーする
             $wAuto = $true; $wAsk = $true
             try { if ($Config.Watch -and ($Config.Watch.PSObject.Properties.Name -contains 'AutoCopy')) { $wAuto = [bool]$Config.Watch.AutoCopy } } catch { }
             try { if ($Config.Watch -and ($Config.Watch.PSObject.Properties.Name -contains 'AskBeforeCopy')) { $wAsk = [bool]$Config.Watch.AskBeforeCopy } } catch { }
@@ -5637,9 +5638,12 @@ else {
                         }
                     }
                     $wcInv = 0; $wcLink = 0; $wcChk = 0
+                    $wNgKeep = 0   # リンク・要確認のメールで、コピーできなかった件数
                     foreach ($row in $wTodo) {
-                        if ([string]$row.確認 -ne 'コピーした') { continue }
                         $wk = [string]$row.EntryID
+                        if ([string]$row.確認 -eq 'コピー失敗' -and $wKeep.ContainsKey($wk)) { $wNgKeep++ }
+                        if ([string]$row.確認 -ne 'コピーした') { continue }
+                        if ($wDup.ContainsKey($wk)) { continue }   # 同じメールが 2 か所にあるとき、コピーは 1 回。件数も 1 回だけ数える
                         if (-not $wKeep.ContainsKey($wk)) { $wcInv++ } elseif ([string]$wKeep[$wk] -eq '未処理（リンク）') { $wcLink++ } else { $wcChk++ }
                     }
                     $wParts = @()
@@ -5649,7 +5653,8 @@ else {
                     if ($wcInv -gt 0)  { $wCopyLines += "請求書 $wcInv 件　→　「○月分」" }
                     if ($wcLink -gt 0) { $wCopyLines += "リンクの請求書 $wcLink 件　→　「$WatchLinkFolder」" }
                     if ($wcChk -gt 0)  { $wCopyLines += "要確認 $wcChk 件　→　「$WatchCheckFolder」" }
-                    if ($wNg -gt 0)    { $wCopyLines += "コピーできなかった $wNg 件（「やること」のいちばん上にあります）" }
+                    if (($wNg - $wNgKeep) -gt 0) { $wCopyLines += "コピーできなかった請求書 $($wNg - $wNgKeep) 件（「やること」のいちばん上にあります）" }
+                    if ($wNgKeep -gt 0) { $wCopyLines += "フォルダへコピーできなかった、リンクの請求書・要確認のメール $wNgKeep 件（分類はそのままです。わけは、メールの「ツールが見たところ」にあります）" }
                     if ($wOk -gt 0)    { $wCopyPlace = "コピー先：$wPlace（コピーのあと読み直して、$wSeenCount 件があることを確かめました）" }
                     if ($wOk -gt 0) { $wCopyNote = "メール $wOk 件を、コピー先（$wPlace）へコピーしました：" + ($wParts -join '、') + "（コピーのあと、コピー先を読み直して、$wSeenCount 件があることを確かめました）。" }
                     else { $wCopyNote = 'コピーできたメールは、ありません。' }
@@ -5661,7 +5666,8 @@ else {
             # リンクの請求書・要確認のメールは、コピーしても、人が見るメールのまま（「確認」を元に戻す。コピー先の列は残す）
             foreach ($row in $out) {
                 $wk = [string]$row.EntryID
-                if ($wk -and $wKeep.ContainsKey($wk) -and [string]$row.確認 -eq 'コピーした') { $row.確認 = [string]$wKeep[$wk] }
+                #   コピーできなかったときも、分類は元のまま（「理由」に、できなかったわけが入っている）。次の回に、もう一度コピーする
+                if ($wk -and $wKeep.ContainsKey($wk) -and ([string]$row.確認 -eq 'コピーした' -or [string]$row.確認 -eq 'コピー失敗')) { $row.確認 = [string]$wKeep[$wk] }
             }
             $wSorted = @($out | Sort-Object @{ Expression = { Get-ValueRank '確認' ([string]$_.確認) } }, @{ Expression = { $_.受信日時 }; Descending = $true })
             $wNew  = @($wSorted | Where-Object { [string]$_.確認 -eq 'コピーした' })
@@ -5776,7 +5782,7 @@ else {
             $wLeft = @($wFail) + @($wErr) + @($wRest) + @($wLink)
             if ($wLeft.Count -gt 0) {
                 Write-Host ''
-                Write-Host '---- 人がまだ処理していない、請求書のメール（コピーしていないもの） ----' -ForegroundColor Red
+                Write-Host '---- 人がまだ処理していない、請求書のメール（コピーできなかったもの・リンクの請求書など） ----' -ForegroundColor Red
                 $wShown = 0
                 foreach ($wr in $wLeft) {
                     if ($wShown -ge 30) { Write-Host "    …（残り $($wLeft.Count - 30) 件は、一覧を見てください）"; break }
