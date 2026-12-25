@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-10'
+$ToolVersion = '2026-12-25-11'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -2318,6 +2318,22 @@ button{cursor:pointer}
 .ltools{display:flex;align-items:center;gap:10px;margin-top:7px;font-size:12px;color:#3b4454;flex-wrap:wrap}
 .ltools select{padding:3px 6px;border:1px solid #cfd5de;border-radius:6px;background:#fff}
 .ltools label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.hid{margin:6px 0 0;font-size:12px;color:#3b4454}
+.hid button{border:0;background:none;padding:0;margin-left:6px;color:#1a4fb0;text-decoration:underline}
+.pbtn{margin-left:auto;padding:2px 8px;border:1px solid #cfd5de;border-radius:6px;background:#fff;font-size:12px;font-weight:400;color:#3b4454;white-space:nowrap}
+.pbtn:hover{background:#eef3fb}
+.sidetop{display:flex;margin:0 2px 6px}
+.strip{display:none;flex:0 0 34px;width:34px;border:0;border-right:1px solid #d9dee6;background:#e9edf3;color:#1a4fb0;font-size:13px;font-weight:700;padding:12px 0;align-items:flex-start;justify-content:center;cursor:pointer}
+.strip span{display:block;width:1em;word-break:break-all;overflow-wrap:anywhere;white-space:normal;line-height:1.35}
+.homebtn{display:none}
+body.noside .homebtn{display:inline-block}
+.strip:hover{background:#dbe5f5}
+body.noside .side{display:none}
+body.noside #sideOpen{display:flex}
+@media (min-width:1100px){body.nolist .list{display:none}body.nolist #listOpen{display:flex}}
+@media (max-width:1099px){#listHide{display:none}}
+.card.res summary{cursor:pointer;font-weight:700;font-size:15px}
+.card.res[open] summary{margin-bottom:6px}
 .other{margin:6px 0 0;font-size:12px}
 .other button{border:0;background:none;padding:0;color:#1a4fb0;text-decoration:underline}
 .items{flex:1 1 auto;overflow-y:auto;outline:none}
@@ -2447,15 +2463,18 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
 <div class="alert" id="alert" hidden></div>
 <noscript><p>この画面を表示できません（ブラウザーの設定で、スクリプトが止められています）。同じフォルダにある、名前の終わりが「_表.html」の一覧か、CSV を開いてください。</p></noscript>
 <div class="body">
+  <button class="strip" id="sideOpen" type="button" title="左の分類を出す"><span>＋分類を出す</span></button>
   <nav class="side" id="side" aria-label="分類"></nav>
+  <button class="strip" id="listOpen" type="button" title="メールの一覧を出す"><span>＋一覧を出す</span></button>
   <section class="list" aria-label="メールの一覧">
     <div class="lhead">
-      <h2><span id="ltitle"></span><small id="lcount"></small></h2>
+      <h2><span id="ltitle"></span><small id="lcount"></small><button class="pbtn" id="listHide" type="button" title="一覧をかくして、右を広く使う">◀ かくす</button></h2>
       <p class="lhint" id="lhint"></p>
       <div class="ltools">
         <label>並び順 <select id="sort"><option value="rank">大事な順</option><option value="new">新しい順</option><option value="old">古い順</option><option value="from">差出人の順</option></select></label>
-        <label><input type="checkbox" id="hide"> 確認したメールをかくす</label>
+        <label><input type="checkbox" id="hide" checked> 確認したメールをかくす</label>
       </div>
+      <p class="hid" id="hidnote" hidden></p>
       <p class="other" id="other" hidden></p>
     </div>
     <div class="items" id="items" tabindex="0"></div>
@@ -2513,7 +2532,14 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     try { window.localStorage.setItem(LS, JSON.stringify(done)); } catch (e) { lsOk = false; }
   }
 
-  var view = 'g:todo', query = '', sortBy = 'rank', hideDone = false, sel = -1, shown = [];
+  // ---- 画面の設定（パネルを出す・かくす、確認したメールをかくす）。ブラウザーに覚えさせる
+  var UI = 'seikyuWatchUi.v1', ui = {};
+  try { ui = JSON.parse(window.localStorage.getItem(UI) || '{}') || {}; } catch (e) { ui = {}; }
+  if (typeof ui !== 'object') { ui = {}; }
+  function saveUi() { try { window.localStorage.setItem(UI, JSON.stringify(ui)); } catch (e) { } }
+  function setPanel(cls, off) { ui[cls] = !!off; if (off) { document.body.classList.add(cls); } else { document.body.classList.remove(cls); } saveUi(); }
+  var prefHide = (ui.hide !== false);   // 確認したメールは、はじめはかくす
+  var view = 'g:todo', query = '', sortBy = 'rank', hideDone = prefHide, sel = -1, shown = [];
   function $(id) { return document.getElementById(id); }
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) { e.className = cls; } if (text != null) { e.textContent = text; } return e; }
   function inView(r, v) {
@@ -2547,6 +2573,8 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   }
   function renderSide() {
     var side = $('side'); side.textContent = '';
+    var stp = el('div', 'sidetop'), shb = el('button', 'pbtn', '◀ 分類をかくす'); shb.type = 'button'; shb.id = 'sideHide'; shb.title = '左の分類をかくして、広く使う';
+    shb.onclick = function () { setPanel('noside', true); }; stp.appendChild(shb); side.appendChild(stp);
     var home = el('button', 'nav home' + (sel < 0 ? ' cur' : ''), null);
     home.type = 'button'; home.appendChild(el('span', 'lb', 'はじめの画面')); home.onclick = function () { sel = -1; document.body.classList.add('showd'); refresh(); };
     side.appendChild(home);
@@ -2604,6 +2632,14 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     $('ltitle').textContent = info.title;
     $('lcount').textContent = shown.length + ' 件' + (q ? '（「' + query.trim() + '」でさがした結果）' : '');
     $('lhint').textContent = info.hint || '';
+    $('hide').checked = hideDone;
+    var hn = $('hidnote'), hidden = 0, hi; hn.textContent = ''; hn.hidden = true;
+    if (hideDone) { for (hi = 0; hi < rows.length; hi++) { if (inView(rows[hi], view) && !(q && rows[hi].text.indexOf(q) < 0) && isDone(rows[hi]) && rows[hi].i !== sel) { hidden++; } } }
+    if (hidden > 0) {
+      hn.appendChild(document.createTextNode('確認ずみ ' + hidden + ' 件をかくしています。'));
+      var hb = el('button', null, '表示する'); hb.type = 'button'; hb.onclick = function () { hideDone = false; renderList(); if (sel >= 0) { renderDetail(); } };
+      hn.appendChild(hb); hn.hidden = false;
+    }
     var other = $('other'); other.textContent = ''; other.hidden = true;
     if (q && view !== 'all') {
       var n = 0; for (var i = 0; i < rows.length; i++) { if (rows[i].text.indexOf(q) >= 0) { n++; } }
@@ -2613,7 +2649,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     if (shown.length === 0) {
       var em = el('div', 'empty'), total = count(view, false);
       if (q) { em.appendChild(el('b', null, '「' + query.trim() + '」に合うメールは、ありません。')); em.appendChild(el('span', null, '文字を短くするか、左の「すべてのメール」でさがしてください。')); }
-      else if (total > 0) { em.appendChild(el('span', 'big', '✔')); em.appendChild(el('b', null, 'この分類のメールは、すべて確認しました。')); em.appendChild(el('span', null, '「確認したメールをかくす」を外すと、もう一度見られます。')); }
+      else if (total > 0) { em.appendChild(el('span', 'big', '✔')); em.appendChild(el('b', null, 'この分類のメールは、すべて確認しました。')); em.appendChild(el('span', null, '上の「表示する」を押すと、もう一度見られます。')); }
       else if (view === 'g:todo') { em.appendChild(el('span', 'big', '✔')); em.appendChild(el('b', null, '人の確認が必要なメールは、ありません。')); em.appendChild(el('span', null, '左の「念のため見る」も、時間のあるときに見てください。')); }
       else { em.appendChild(el('b', null, 'この分類のメールは、ありません。')); }
       box.appendChild(em);
@@ -2683,7 +2719,8 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     var okp = el('p', 'okline'); okp.appendChild(document.createTextNode('問題なし（何もしなくてよいメール）：' + okn + ' 件　'));
     if (okn > 0) { var okb = el('button', 'lnk', '見る'); okb.type = 'button'; okb.onclick = function () { setView('g:ok'); document.body.classList.remove('showd'); }; okp.appendChild(okb); }
     ov.appendChild(okp);
-    var res = el('div', 'card res'); res.appendChild(el('h3', null, '今回コピーしたメール'));
+    var res = el('details', 'card res'); res.appendChild(el('summary', null, '今回コピーしたメール'));
+    res.open = !ui.copyClosed; res.ontoggle = function () { ui.copyClosed = !res.open; saveUi(); };
     var lines = meta.lines || [];
     if (lines.length > 0) {
       var cl = el('ul', 'cplist'); lines.forEach(function (t) { if (t) { cl.appendChild(el('li', null, t)); } }); res.appendChild(cl);
@@ -2691,6 +2728,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     } else { res.appendChild(el('p', 'sent', meta.copy || 'コピーしたメールは、ありません。')); }
     ov.appendChild(res);
     var more = el('details', 'card more'); more.appendChild(el('summary', null, 'くわしい説明・使い方'));
+    more.open = !!ui.moreOpen; more.ontoggle = function () { ui.moreOpen = more.open; saveUi(); };
     more.appendChild(el('h3', null, 'ツールがしたこと・していないこと'));
     var ul = el('ul');
     if (lines.length > 0 && meta.copy) { ul.appendChild(el('li', null, meta.copy)); }
@@ -2698,6 +2736,8 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     more.appendChild(el('h3', null, 'この画面の使い方'));
     var ol = el('ol');
     ['左で分類をえらぶと、まん中にメールが並びます。まずは「やること」を上から見てください。',
+      '「確認した」を付けたメールは、次からは一覧にかくれます。一覧の上の「表示する」で、いつでも見られます。',
+      '左の分類と、まん中の一覧は、「◀ かくす」でかくせます。かくしたあとは、左はしの「＋ 分類を出す」「＋ 一覧を出す」で、もどせます。',
       'メールをえらぶと、右に「やること」と、ツールがそう判断したわけが出ます。',
       '「メールを Outlook で開く」で、そのメールが開きます（はじめに 1 回だけ「リンクを使えるようにする.bat」が必要です）。',
       '見終わったら「確認した → 次のメールへ」を押します。そのメールはうすくなり、次の、まだ見ていないメールへ進みます。その分類が終わると、はじめの画面にもどります。',
@@ -2731,6 +2771,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   // その分類を開いて、まだ見ていない、いちばん上のメールをえらぶ
   function startStep(v) {
     view = v; sel = -1; query = ''; $('q').value = ''; $('sbox').className = 'search';
+    hideDone = prefHide;
     shown = compute();
     if (shown.length === 0 && hideDone) { hideDone = false; $('hide').checked = false; shown = compute(); }   // 全部確認ずみの分類を、もう一度見るとき
     var pick = -1, k;
@@ -2747,6 +2788,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     for (i = 0; i < shown.length; i++) { if (shown[i].i === sel) { pos = i; break; } }
     var bar = el('div', 'dbar');
     var bk = el('button', 'sbtn back', '← 一覧にもどる'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(bk);
+    var hm = el('button', 'sbtn homebtn', 'はじめの画面'); hm.type = 'button'; hm.onclick = function () { sel = -1; document.body.classList.add('showd'); refresh(); }; bar.appendChild(hm);
     var pv = el('button', 'sbtn', '↑ 前のメール'); pv.type = 'button'; pv.disabled = pos <= 0; pv.onclick = function () { move(-1); }; bar.appendChild(pv);
     var nx = el('button', 'sbtn', '↓ 次のメール'); nx.type = 'button'; nx.disabled = pos < 0 || pos >= shown.length - 1; nx.onclick = function () { move(1); }; bar.appendChild(nx);
     if (pos >= 0) { bar.appendChild(el('span', null, (pos + 1) + ' ／ ' + shown.length + ' 件')); }
@@ -2786,7 +2828,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
 
   // ---- 動き
   function refresh() { renderSide(); renderProg(); renderList(); renderDetail(); }
-  function setView(v) { view = v; sel = -1; refresh(); $('items').scrollTop = 0; }
+  function setView(v) { view = v; sel = -1; hideDone = prefHide; if (document.body.classList.contains('nolist')) { setPanel('nolist', false); } refresh(); $('items').scrollTop = 0; }
   function select(i, narrowOpen) {
     var wasHome = sel < 0;
     sel = i;
@@ -2820,10 +2862,13 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     renderSide(); renderProg(); renderList(); renderDetail();
     $('items').scrollTop = top;
   }
-  $('q').addEventListener('input', function () { query = this.value; $('sbox').className = 'search' + (query ? ' has' : ''); renderList(); if (sel >= 0) { renderDetail(); } });
+  $('q').addEventListener('input', function () { if (document.body.classList.contains('nolist')) { setPanel('nolist', false); } query = this.value; $('sbox').className = 'search' + (query ? ' has' : ''); renderList(); if (sel >= 0) { renderDetail(); } });
   $('qx').onclick = function () { $('q').value = ''; query = ''; $('sbox').className = 'search'; renderList(); if (sel >= 0) { renderDetail(); } $('q').focus(); };
   $('sort').onchange = function () { sortBy = this.value; renderList(); if (sel >= 0) { renderDetail(); } };
-  $('hide').onchange = function () { hideDone = this.checked; renderList(); if (sel >= 0) { renderDetail(); } };
+  $('hide').onchange = function () { hideDone = this.checked; prefHide = hideDone; ui.hide = hideDone; saveUi(); renderList(); if (sel >= 0) { renderDetail(); } };
+  $('sideOpen').onclick = function () { setPanel('noside', false); };
+  $('listOpen').onclick = function () { setPanel('nolist', false); };
+  $('listHide').onclick = function () { setPanel('nolist', true); };
   document.addEventListener('keydown', function (ev) {
     var t = ev.target, tag = t && t.tagName ? t.tagName.toLowerCase() : '';
     if (ev.key === 'Escape') { if (tag === 'input' && query) { $('qx').onclick(); } else if (document.body.classList.contains('showd')) { document.body.classList.remove('showd'); } return; }
@@ -2841,6 +2886,8 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   if (meta.fatal) { var al = $('alert'); al.hidden = false; al.textContent = '※ ' + meta.fatal + '　最後まで調べられていません。ここに出ているのは、止まるまでの分です。Outlook を開き直して、もう一度実行してください。'; }
   // アプリの窓（アドレスバーのない窓）で開いたときに、窓が小さければ、画面いっぱいに広げる（ふつうのタブでは何も起きない）
   try { if (window.outerWidth && window.outerWidth < 1200 && window.screen && window.screen.availWidth >= 1200) { window.moveTo(0, 0); window.resizeTo(window.screen.availWidth, window.screen.availHeight); } } catch (e) { }
+  if (ui.noside) { document.body.classList.add('noside'); }
+  if (ui.nolist) { document.body.classList.add('nolist'); }
   document.body.classList.add('showd');
   refresh();
 })();
