@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-16'
+$ToolVersion = '2026-12-25-17'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -4664,15 +4664,17 @@ if ($WatchReset) {
     try {
         # コピー先のデータファイル（名前の空白の全角・半角の違いは気にしない）
         $copyMailbox = [string]$Olk.CopyMailbox
-        $rsStoreOk = $false
         $rsWant = ConvertTo-MatchText $copyMailbox
+        $rsHits = @()
         foreach ($top in $ns.Folders) {
-            if ((ConvertTo-MatchText ([string]$top.Name)) -eq $rsWant) { $copyMailbox = [string]$top.Name; $rsStoreOk = $true; break }
+            if ((ConvertTo-MatchText ([string]$top.Name)) -eq $rsWant) { $rsHits += [string]$top.Name }
         }
-        if (-not $rsStoreOk) { $rsStop = "コピー先の「$copyMailbox」が Outlook に見つかりません。Outlook の左側に、その名前のデータファイルが表示されているかご確認ください。" }
+        if ($rsHits.Count -eq 0) { $rsStop = "コピー先の「$copyMailbox」が Outlook に見つかりません。Outlook の左側に、その名前のデータファイルが表示されているかご確認ください。" }
+        elseif ($rsHits.Count -gt 1) { $rsStop = "コピー先の「$copyMailbox」に当てはまるデータファイルが、Outlook に $($rsHits.Count) つあります（$($rsHits -join '、')）。どれがコピー先か決められないため、リセットできません。" }
+        else { $copyMailbox = [string]$rsHits[0] }
         $rsRoot = $null
         if (-not $rsStop) {
-            try { $rsRoot = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $false } catch { $rsRoot = $null }
+            try { $rsRoot = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $false } catch { if (Test-OutlookDisconnected $_) { throw }; $rsRoot = $null }
             if (-not $rsRoot) { $rsNone = "コピー先フォルダ（$copyMailbox\$([string]$Olk.CopyRoot)）は、まだありません。リセット対象のメールはありません。" }
         }
         if ($rsRoot) {
@@ -4689,6 +4691,28 @@ if ($WatchReset) {
                     $rsStop = "コピー先（$rsPlace）が、調べるメールボックスと同じ場所にあるため、リセットできません。リセットは、コピー先がテスト用のデータファイルのときだけ使えます。"
                 }
             }
+            # 念のため 2b：コピー先のデータファイルが、Outlook データファイル（.pst）で、ふだん使うメールボックス（既定の場所）ではないこと
+            #   確かめられないときは、止める（会社のメールボックスや共有メールボックスを、まちがって片付けないため）
+            if (-not $rsStop) {
+                $rsIsPst = $false; $rsIsDefault = $true
+                try {
+                    $rsStore = $rsRoot.Store
+                    $rsFile = ([string]$rsStore.FilePath).Trim()
+                    if (([int]$rsStore.ExchangeStoreType -eq 3) -and $rsFile.ToLower().EndsWith('.pst')) { $rsIsPst = $true }
+                } catch { $rsIsPst = $false }
+                try {
+                    $rsDefId = [string]$ns.GetDefaultFolder(6).Parent.StoreID
+                    if ($rsDefId -and ([string]$rsRoot.StoreID) -and ($rsDefId -ne [string]$rsRoot.StoreID)) { $rsIsDefault = $false }
+                } catch { $rsIsDefault = $true }
+                if ($rsIsDefault) { $rsStop = "コピー先（$rsPlace）が、ふだん使うメールボックスの中にあるため、リセットできません。リセットは、コピー先がテスト用のデータファイルのときだけ使えます。" }
+                elseif (-not $rsIsPst) { $rsStop = "コピー先（$rsPlace）が、テスト用の Outlook データファイル（.pst）であることを確認できないため、リセットできません。リセットは、コピー先がテスト用のデータファイルのときだけ使えます。" }
+            }
+            # 念のため 2c：コピー先が「削除済みアイテム」の中にないこと（そこから消すと、元に戻せないため）
+            if (-not $rsStop) {
+                $rsTrashPath = ''
+                try { $rsTrashPath = [string]$rsRoot.Store.GetDefaultFolder(3).FolderPath } catch { $rsTrashPath = '' }
+                if ($rsTrashPath -and (Test-FolderOverlap $rsTrashPath $rsRootPath)) { $rsStop = "コピー先（$rsPlace）が「削除済みアイテム」の中にあるため、リセットできません（そこから消すと、元に戻せません）。" }
+            }
             # 念のため 3：担当者の控え（Check.Folder）と重ならないこと
             if (-not $rsStop) {
                 $rsHumanPath = ''
@@ -4702,7 +4726,7 @@ if ($WatchReset) {
         }
         if ($rsRoot -and -not $rsStop) {
             # 対象のフォルダ：コピー先のすぐ下の「○月分」（CopyFolderName の形）と、「リンクの請求書」「要確認」
-            $rsPat = '^' + ([regex]::Escape(([string]$Olk.CopyFolderName).Trim())).Replace('\{yyyy}', '\d{4}').Replace('\{MM}', '\d{2}').Replace('\{M}', '\d{1,2}') + '$'
+            $rsPat = '^' + ([regex]::Escape(([string]$Olk.CopyFolderName).Trim())).Replace('\{yyyy}', '[0-9]{4}').Replace('\{MM}', '[0-9]{2}').Replace('\{M}', '[0-9]{1,2}') + '$'
             $rsNames = @(@($WatchLinkFolder, $WatchCheckFolder) | Where-Object { $_ })
             foreach ($sub in $rsRoot.Folders) {
                 $rsSubName = [string]$sub.Name
@@ -4711,13 +4735,16 @@ if ($WatchReset) {
             foreach ($folder in $rsFolders) {
                 $rsFolderPath = [string]$folder.FolderPath
                 $rsFolderStore = [string]$folder.StoreID
+                if (-not $rsFolderPath -or -not $rsFolderStore -or -not $rsFolderPath.StartsWith(($rsRootPath.TrimEnd([char]92) + '\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'コピー先のフォルダの場所を読み取れませんでした' }
                 Write-Host ('コピー先を確認しています: ' + $rsFolderPath.TrimStart([char]92))
                 foreach ($ci in $folder.Items) {
                     try {
                         if ($ci.Class -ne 43) { continue }
                         $rsWhen = ''
                         try { $rsWhen = ([datetime]$ci.ReceivedTime).ToString('yyyy/MM/dd HH:mm') } catch { $rsWhen = '' }
-                        $rsTargets.Add([pscustomobject]@{ フォルダ = [string]$folder.Name; 受信日時 = $rsWhen; 差出人 = [string]$ci.SenderName; 件名 = [string]$ci.Subject; 結果 = ''; EntryID = [string]$ci.EntryID; StoreID = $rsFolderStore; FolderPath = $rsFolderPath })
+                        $rsEntry = [string]$ci.EntryID
+                        if (-not $rsEntry) { throw 'メールの場所を読み取れませんでした' }
+                        $rsTargets.Add([pscustomobject]@{ フォルダ = [string]$folder.Name; 受信日時 = $rsWhen; 差出人 = [string]$ci.SenderName; 件名 = [string]$ci.Subject; 結果 = ''; EntryID = $rsEntry; StoreID = $rsFolderStore; FolderPath = $rsFolderPath })
                     }
                     finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
                 }
@@ -4744,9 +4771,9 @@ if ($WatchReset) {
     foreach ($folder in $rsFolders) {
         $rsFp = [string]$folder.FolderPath
         $rsN = @($rsTargets | Where-Object { [string]$_.FolderPath -eq $rsFp }).Count
-        Write-Host ("  {0} : {1} 件" -f [string]$folder.Name, $rsN) -ForegroundColor Cyan
+        if ($rsN -gt 0) { Write-Host ("  {0} : {1} 件" -f [string]$folder.Name, $rsN) -ForegroundColor Cyan }
     }
-    Write-Host "上記フォルダ内のメール 合計 $($rsTargets.Count) 件を、「削除済みアイテム」へ移動します（削除済みアイテムから元に戻せます）。" -ForegroundColor Cyan
+    Write-Host "上記フォルダ内のメール 合計 $($rsTargets.Count) 件を、コピー先のデータファイル（$copyMailbox）の「削除済みアイテム」へ移動します（そこから元に戻せます）。" -ForegroundColor Cyan
     Write-Host '（元のメール、担当者の控え、保存先のファイル、フォルダ自体は変更しません）'
     $rsShown = 0
     foreach ($t in $rsTargets) {
@@ -4770,7 +4797,8 @@ if ($WatchReset) {
         try {
             if ($t.StoreID) { $rsItem = $ns.GetItemFromID($t.EntryID, $t.StoreID) } else { $rsItem = $ns.GetItemFromID($t.EntryID) }
             # 念のため：今も、そのフォルダにあるメールだけを移す
-            if ($rsItem.Class -ne 43 -or ([string]$rsItem.Parent.FolderPath) -ne [string]$t.FolderPath) { throw '対象のフォルダにないため、移動していません' }
+            $rsNowPath = [string]$rsItem.Parent.FolderPath
+            if ($rsItem.Class -ne 43 -or -not $rsNowPath -or -not [string]$t.FolderPath -or ($rsNowPath -ne [string]$t.FolderPath)) { throw '対象のフォルダにないため、移動していません' }
             $rsItem.Delete()
             $t.結果 = '削除済みアイテムへ移動'
             $rsOk++
@@ -4788,12 +4816,12 @@ if ($WatchReset) {
     Write-Host ''
     Write-Host '================ コピーのリセット 結果 ================'
     if ($rsFatal) { Write-Host ('※ ' + $rsFatal + ' 処理が完了していません。Outlook を再起動のうえ、再度実行してください。') -ForegroundColor Red }
-    Write-Host "削除済みアイテムへ移動 : $rsOk 件" -ForegroundColor Green
+    Write-Host "削除済みアイテムへ移動 : $rsOk 件（コピー先のデータファイル「$copyMailbox」の「削除済みアイテム」にあります）" -ForegroundColor Green
     if ($rsNg -gt 0) { Write-Host "移動できなかったメール : $rsNg 件（一覧の「結果」の列をご確認ください）" -ForegroundColor Red }
     $rsRest = $rsTargets.Count - $rsOk - $rsNg
     if ($rsRest -gt 0) { Write-Host "未処理のまま           : $rsRest 件" -ForegroundColor Red }
     if ($rsCsv) { Write-Host "一覧 : $rsCsv" }
-    Write-Host '次に「未処理チェック.bat」を実行すると、これらのメールは、再びコピーの対象になります。'
+    if ($rsOk -gt 0) { Write-Host '次に「未処理チェック.bat」を実行すると、移動したメールは、再びコピーの対象になります。' }
     Write-Host '結果画面の「確認済み」の記録は、変更していません（解除する場合は、結果画面の「すべてのメール」で確認済みを表示し、「確認済みを一括解除」を押してください）。'
     Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     if ($rsFatal -or $rsNg -gt 0) { exit 1 }
