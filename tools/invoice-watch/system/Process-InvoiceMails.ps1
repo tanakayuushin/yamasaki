@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-05'
+$ToolVersion = '2026-12-25-06'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -2169,8 +2169,593 @@ function Get-BadgeHtml {
     return $cell
 }
 
+# ==== 未処理チェックの画面（アプリのような画面） ここから ====
+# 文字を、画面の中のデータ（JSON）に入れられる形にする（< > & ' も \u の形にして、画面の作りを壊せないようにする）
+function ConvertTo-JsText {
+    param($Text)
+    $jt = [string]$Text
+    $jb = New-Object System.Text.StringBuilder
+    [void]$jb.Append([char]34)
+    foreach ($jc in $jt.ToCharArray()) {
+        $jn = [int]$jc
+        if ($jn -eq 34) { [void]$jb.Append('\"') }
+        elseif ($jn -eq 92) { [void]$jb.Append('\\') }
+        elseif ($jn -lt 32 -or $jn -eq 60 -or $jn -eq 62 -or $jn -eq 38 -or $jn -eq 39 -or $jn -eq 127 -or $jn -eq 0x2028 -or $jn -eq 0x2029 -or ($jn -ge 0xD800 -and $jn -le 0xDFFF)) { [void]$jb.Append('\u' + $jn.ToString('x4')) }
+        else { [void]$jb.Append($jc) }
+    }
+    [void]$jb.Append([char]34)
+    return $jb.ToString()
+}
+# 名前と値の組を、{ "名前":"値", … } の形にする（$Pairs は、名前・値・名前・値…の順）
+function ConvertTo-JsObject {
+    param([string[]]$Pairs)
+    $jp = New-Object System.Collections.Generic.List[string]
+    for ($ji = 0; $ji + 1 -lt $Pairs.Count; $ji += 2) { $jp.Add((ConvertTo-JsText $Pairs[$ji]) + ':' + (ConvertTo-JsText $Pairs[$ji + 1])) }
+    return '{' + ($jp -join ',') + '}'
+}
+# 未処理チェックの画面：左に分類、まん中にメールの一覧、右に内容（メールを 1 通ずつ確かめるための画面）
+#   番号は、Write-Report と同じ付け方（メールの行に、上から順）。「メールを開く.bat」の番号と同じになる
+function Write-WatchApp {
+    param($Rows, [string]$HtmlPath, [string]$TableName = '', [string]$CsvName = '', [string]$Sub = '', [string]$Lead = '', [string]$CopyNote = '', [string[]]$Notes = @(), [string]$Fatal = '', [bool]$TagMode = $false, [string]$Version = '')
+    $copyGap = '保存先に PDF はあるのに、人の控えのフォルダに、このメールのコピーが見当たりません。控えへのコピーを忘れていないか、見てください。'
+    if ($TagMode) { $copyGap = '処理済みの印（分類項目）や、保存先の PDF はあるのに、人の控えのフォルダに、このメールのコピーが見当たりません。控えへのコピーを忘れていないか、見てください。' }
+    $defs = @(
+        @('コピー失敗', 'コピーできなかった', 'todo', 'red', 'ツールがコピーしようとして、できませんでした。メールを開いて、いつもの手順で、手でコピーしてください。できなかったわけは、下の「ツールが見たところ」にあります。'),
+        @('確認できない', '確かめられなかった', 'todo', 'red', 'ツールが、このメールの中を確かめられませんでした。メールを開いて、請求書かどうかを見てください。'),
+        @('コピーした', '今回コピーした', 'todo', 'green', 'ツールが、このメールをコピー先へコピーしました。メールを開いて中身を確かめ、請求書の PDF を保存してください。'),
+        @('未処理（請求書）', 'まだの請求書', 'todo', 'red', '請求書らしいメールですが、人の控えにも、コピー先にもありません。メールを開いて確かめ、いつもの手順で処理してください。'),
+        @('未処理（リンク）', 'リンクの請求書', 'todo', 'amber', 'リンクから請求書を受け取るメールです。ツールはコピーしません。メールを開いてリンクから請求書を受け取り、いつもの手順で処理してください。'),
+        @('ツールがコピー済み', '前にツールがコピー', 'maybe', 'blue', '前にツールがコピー先へコピーしたメールです。人の控えのフォルダには、まだありません。確認が終わっていなければ、見てください。'),
+        @('コピーもれ？', 'コピーもれかも', 'maybe', 'amber', $copyGap),
+        @('保存もれ？', '保存もれかも', 'maybe', 'amber', '人はコピー済みですが、請求書の PDF が、保存先の同じ月のフォルダに見当たりません。保存を忘れていないか、見てください。印刷し直したり、まとめて保存したときは、保存してあっても、ここに出ることがあります。'),
+        @('保存もれ？（リンク）', 'リンクの保存もれかも', 'maybe', 'yellow', '人はコピー済みの、リンクの請求書です。保存先に、それらしいファイルが見当たりません（目安です）。保存を忘れていないか、見てください。'),
+        @('要確認', '請求書かもしれない', 'maybe', 'yellow', '請求書かもしれませんが、ツールには言い切れません。人はまだ処理していません。メールを開いて、請求書かどうかを見てください。'),
+        @('処理済み', '人が処理済み', 'ok', 'ok', '人がコピー済みで、問題は見当たりません。何もしなくて大丈夫です。'),
+        @('対応不要らしい', '対応不要らしい', 'ok', 'gray', '再送の古いほう、同じ添付のメール、ほかの書類などです。たぶん、何もしなくて大丈夫です。'),
+        @('確認済み', '出さない印つき', 'ok', 'gray', '人が Outlook で「次から出さない」ための分類項目を付けたメールです。何もしなくて大丈夫です。')
+    )
+    $stJson = New-Object System.Collections.Generic.List[string]
+    foreach ($d in $defs) { $stJson.Add((ConvertTo-JsObject @('name', $d[0], 'label', $d[1], 'group', $d[2], 'kind', $d[3], 'todo', $d[4]))) }
+    # 番号（Write-Report と同じ付け方）
+    $noMap = @{}
+    $no = 0
+    foreach ($r in $Rows) {
+        $eid = [string]$r.EntryID
+        if (-not $eid -or $noMap.ContainsKey($eid)) { continue }
+        $no++
+        $noMap[$eid] = $no
+    }
+    $rowJson = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $Rows) {
+        $eid = [string]$r.EntryID
+        $rno = ''
+        if ($eid -and $noMap.ContainsKey($eid)) { $rno = [string]$noMap[$eid] }
+        $key = [string]$r.MessageId
+        if (-not $key) { $key = $eid }
+        $rowJson.Add((ConvertTo-JsObject @(
+            'no', $rno, 'st', [string]$r.確認, 'dt', [string]$r.受信日時, 'from', [string]$r.差出人, 'subj', [string]$r.件名,
+            'att', [string]$r.添付ファイル, 'why', [string]$r.理由, 'cp', [string]$r.コピー先, 'sf', [string]$r.保存先のファイル,
+            'fo', [string]$r.フォルダ, 'cat', [string]$r.分類項目, 'hum', [string]$r.人の処理, 'mt', [string]$r.見立て,
+            'href', [string](Get-MailHref $r), 'key', $key)))
+    }
+    $noteJson = New-Object System.Collections.Generic.List[string]
+    foreach ($nt in @($Notes)) { if ($nt) { $noteJson.Add((ConvertTo-JsText $nt)) } }
+    $metaJson = '{' + (ConvertTo-JsText 'sub') + ':' + (ConvertTo-JsText $Sub) + ',' + (ConvertTo-JsText 'lead') + ':' + (ConvertTo-JsText $Lead) + ',' +
+        (ConvertTo-JsText 'copy') + ':' + (ConvertTo-JsText $CopyNote) + ',' + (ConvertTo-JsText 'fatal') + ':' + (ConvertTo-JsText $Fatal) + ',' +
+        (ConvertTo-JsText 'table') + ':' + (ConvertTo-JsText $TableName) + ',' + (ConvertTo-JsText 'csv') + ':' + (ConvertTo-JsText $CsvName) + ',' +
+        (ConvertTo-JsText 'made') + ':' + (ConvertTo-JsText ((Get-Date).ToString('yyyy/MM/dd HH:mm'))) + ',' + (ConvertTo-JsText 'version') + ':' + (ConvertTo-JsText $Version) + ',' +
+        (ConvertTo-JsText 'notes') + ':[' + ($noteJson -join ',') + ']}'
+    $data = '{"meta":' + $metaJson + ',"states":[' + ($stJson -join ',') + '],"rows":[' + ($rowJson -join ',') + ']}'
+    $page = @'
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>請求メール 未処理チェック</title>
+<style>
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{font-family:"Yu Gothic UI","Meiryo UI",Meiryo,"Hiragino Sans","Segoe UI",sans-serif;font-size:14px;line-height:1.55;color:#1f2733;background:#eef1f5;display:flex;flex-direction:column;overflow:hidden}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid #2f6fde;outline-offset:1px}
+/* ---- 上の帯 ---- */
+.top{flex:0 0 auto;display:flex;align-items:center;gap:18px;padding:9px 16px;background:#1d2b44;color:#fff}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.logo{flex:0 0 auto;width:34px;height:34px;border-radius:8px;background:#fff;color:#1d2b44;font-weight:700;font-size:18px;display:flex;align-items:center;justify-content:center}
+.t1{font-size:16px;font-weight:700;white-space:nowrap}
+.t2{font-size:12px;color:#c3cde0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prog{flex:0 1 300px;min-width:170px;margin-left:auto}
+.progt{font-size:12px;color:#dfe6f3;display:flex;justify-content:space-between;gap:8px;white-space:nowrap}
+.progt b{font-size:14px;color:#fff}
+.bar{height:7px;margin-top:3px;border-radius:4px;background:#3a4a68;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:#4cc38a;border-radius:4px;transition:width .2s}
+.search{flex:0 1 320px;position:relative;min-width:180px}
+.search input{width:100%;padding:7px 30px 7px 11px;border:1px solid #3a4a68;border-radius:7px;background:#fff;color:#1f2733}
+.search button{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:24px;height:24px;border:0;border-radius:12px;background:transparent;color:#5d6473;font-size:16px;line-height:1;display:none}
+.search.has button{display:block}
+.alert{flex:0 0 auto;padding:9px 16px;background:#b3261e;color:#fff;font-weight:700}
+/* ---- 3 つの欄 ---- */
+.body{flex:1 1 auto;display:flex;min-height:0}
+.side{flex:0 0 232px;overflow-y:auto;padding:10px 8px 16px;background:#f7f8fa;border-right:1px solid #d9dee6}
+.nav{display:flex;align-items:center;gap:8px;width:100%;padding:6px 9px;margin:1px 0;border:0;border-radius:7px;background:transparent;text-align:left}
+.nav:hover{background:#e6eaf1}
+.nav.on{background:#1d2b44;color:#fff}
+.nav .lb{flex:1 1 auto;min-width:0}
+.nav .ct{flex:0 0 auto;min-width:26px;padding:0 7px;border-radius:10px;background:#e1e5ec;color:#3b4454;font-size:12px;font-weight:700;text-align:center}
+.nav.on .ct{background:#fff;color:#1d2b44}
+.nav.grp{margin-top:10px;font-weight:700}
+.nav.sub{padding-left:28px;font-size:13px}
+.nav.zero{color:#8a93a3}
+.dot{flex:0 0 auto;width:10px;height:10px;border-radius:5px;background:#9aa3b2}
+.g-todo .dot{background:#d93025}.g-maybe .dot{background:#e0a200}.g-ok .dot{background:#2e9e5b}
+.g-todo .grp .ct.left{background:#d93025;color:#fff}
+.g-maybe .grp .ct.left{background:#f3d27a;color:#5c4300}
+.nav.sub .ct{background:transparent;color:#5d6473;font-weight:400;padding:0 4px}
+.nav.sub .ct.left{color:#1f2733;font-weight:700}
+.nav.on .ct,.nav.on .ct.left,.g-todo .nav.grp.on .ct.left,.g-maybe .nav.grp.on .ct.left{background:#fff;color:#1d2b44}
+.nav.home{margin-bottom:2px;font-weight:700;border:1px solid transparent}
+.nav.home.cur{border-color:#b9c4d8;background:#fff}
+.nav.home.cur:after{content:"表示中";font-size:11px;font-weight:400;color:#5d6473}
+.sidefoot{margin:14px 9px 0;padding-top:10px;border-top:1px solid #d9dee6;font-size:12px;color:#5d6473}
+.sidefoot a{color:#1a4fb0}
+/* ---- まん中：一覧 ---- */
+.list{flex:0 0 clamp(340px,33vw,470px);display:flex;flex-direction:column;min-width:0;background:#fff;border-right:1px solid #d9dee6}
+.lhead{flex:0 0 auto;padding:10px 12px 8px;border-bottom:1px solid #e3e7ee}
+.lhead h2{margin:0;font-size:16px;display:flex;align-items:baseline;gap:8px}
+.lhead h2 small{font-size:12px;font-weight:400;color:#5d6473}
+.lhint{margin:3px 0 0;font-size:12px;color:#5d6473}
+.ltools{display:flex;align-items:center;gap:10px;margin-top:7px;font-size:12px;color:#3b4454;flex-wrap:wrap}
+.ltools select{padding:3px 6px;border:1px solid #cfd5de;border-radius:6px;background:#fff}
+.ltools label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.other{margin:6px 0 0;font-size:12px}
+.other button{border:0;background:none;padding:0;color:#1a4fb0;text-decoration:underline}
+.items{flex:1 1 auto;overflow-y:auto;outline:none}
+.it{display:flex;gap:8px;padding:9px 10px 9px 6px;border-bottom:1px solid #edf0f4;border-left:4px solid transparent;cursor:pointer}
+.it:hover{background:#f5f7fa}
+.it.sel{background:#e8f0ff;border-left-color:#2f6fde}
+.it.done .itb{opacity:.55}
+.ck{flex:0 0 auto;width:24px;height:24px;margin-top:1px;border:2px solid #b5bdca;border-radius:12px;background:#fff;color:transparent;font-size:13px;font-weight:700;line-height:1;padding:0}
+.ck:hover{border-color:#2e9e5b;color:#9fd3b6}
+.ck.on{background:#2e9e5b;border-color:#2e9e5b;color:#fff}
+.itb{flex:1 1 auto;min-width:0}
+.r1{display:flex;align-items:center;gap:7px}
+.r1 .from{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#3b4454;font-size:13px}
+.r1 .dt{flex:0 0 auto;font-size:12px;color:#5d6473;white-space:nowrap}
+.r2{margin-top:2px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.r3{font-size:12px;color:#5d6473;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.empty{padding:40px 20px;text-align:center;color:#5d6473}
+.empty b{display:block;margin-bottom:6px;font-size:15px;color:#1f2733}
+.empty .big{display:block;width:46px;height:46px;margin:0 auto 10px;border-radius:23px;background:#dff3e7;color:#1c7a45;font-size:24px;line-height:46px}
+/* ---- しるし（バッジ） ---- */
+.b{display:inline-block;flex:0 0 auto;padding:0 8px;border-radius:10px;font-size:12px;font-weight:700;white-space:nowrap;background:#eceff3;color:#3b4454}
+.k-red{background:#fddcda;color:#a61b14}
+.k-green{background:#d9f0e2;color:#17693b}
+.k-amber{background:#fde3c8;color:#8a4500}
+.k-yellow{background:#fbefc0;color:#6b4e00}
+.k-blue{background:#dbe8ff;color:#1a4fb0}
+.k-gray{background:#eceff3;color:#4a5363}
+.k-ok{background:#e3f3ea;color:#2a6b47}
+/* ---- 右：内容 ---- */
+.detail{flex:1 1 auto;min-width:0;overflow-y:auto;padding:14px 20px 28px;background:#fbfcfd}
+.dbar{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:12px;color:#5d6473}
+.dbar .sp{flex:1 1 auto}
+.sbtn{padding:4px 11px;border:1px solid #cfd5de;border-radius:6px;background:#fff;font-size:13px}
+.sbtn:hover{background:#eef1f5}
+.sbtn[disabled]{opacity:.4;cursor:default}
+.back{display:none}
+.dtitle{margin:8px 0 4px;font-size:19px;line-height:1.4;word-break:break-word}
+.dmeta{color:#3b4454;word-break:break-word}
+.dmeta span+span:before{content:"　・　";color:#b5bdca}
+.todo{margin:14px 0 12px;padding:11px 14px;border-radius:8px;border-left:5px solid #9aa3b2;background:#f0f2f5}
+.todo h3{margin:0 0 2px;font-size:13px}
+.todo p{margin:0;font-size:15px}
+.todo.k-red{background:#fff1f0;border-left-color:#d93025;color:#1f2733}.todo.k-red h3{color:#a61b14}
+.todo.k-green{background:#eef9f2;border-left-color:#2e9e5b;color:#1f2733}.todo.k-green h3{color:#17693b}
+.todo.k-amber{background:#fff5e9;border-left-color:#e07b00;color:#1f2733}.todo.k-amber h3{color:#8a4500}
+.todo.k-yellow{background:#fffae6;border-left-color:#e0a200;color:#1f2733}.todo.k-yellow h3{color:#6b4e00}
+.todo.k-blue{background:#f0f5ff;border-left-color:#2f6fde;color:#1f2733}.todo.k-blue h3{color:#1a4fb0}
+.todo.k-ok,.todo.k-gray{background:#f1f6f3;border-left-color:#7fb596;color:#1f2733}.todo.k-ok h3,.todo.k-gray h3{color:#2a6b47}
+.acts{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:9px 18px;border:1px solid #cfd5de;border-radius:8px;background:#fff;font-weight:700;text-decoration:none;color:#1f2733}
+.btn:hover{background:#eef1f5}
+.btn.pri{background:#2f6fde;border-color:#2f6fde;color:#fff}
+.btn.pri:hover{background:#255fc4}
+.btn.okon{background:#2e9e5b;border-color:#2e9e5b;color:#fff}
+.tip{margin:7px 0 0;font-size:12px;color:#5d6473}
+.fields{margin:16px 0 0;border:1px solid #e3e7ee;border-radius:8px;background:#fff}
+.f{display:flex;gap:12px;padding:9px 14px;border-top:1px solid #edf0f4}
+.f:first-child{border-top:0}
+.f .k{flex:0 0 9.5em;color:#5d6473;font-size:13px}
+.f .v{flex:1 1 auto;min-width:0;word-break:break-word;white-space:pre-wrap}
+.f .v ul{margin:0;padding-left:1.2em}
+/* ---- まとめ ---- */
+.ov h2{margin:4px 0 2px;font-size:19px}
+.ov .lead{margin:0 0 12px;color:#3b4454}
+.tiles{display:flex;gap:12px;flex-wrap:wrap}
+.tile{flex:1 1 150px;min-width:150px;padding:12px 14px;border:1px solid #dfe3e9;border-top:5px solid #9aa3b2;border-radius:9px;background:#fff;text-align:left}
+.tile:hover{background:#f5f7fa}
+.tile .n{display:block;font-size:30px;font-weight:700;line-height:1.15}
+.tile .n small{font-size:13px;font-weight:400}
+.tile .l{display:block;font-weight:700}
+.tile .d{display:block;font-size:12px;color:#5d6473}
+.tile.g-todo{border-top-color:#d93025}.tile.g-maybe{border-top-color:#e0a200}.tile.g-ok{border-top-color:#2e9e5b}
+.card{margin-top:14px;padding:12px 16px;border:1px solid #e3e7ee;border-radius:9px;background:#fff}
+.card h3{margin:0 0 6px;font-size:14px}
+.card ul,.card ol{margin:0;padding-left:1.3em}
+.card li{margin:3px 0}
+.card.res{border-left:5px solid #2f6fde}
+.card .big{font-size:15px;font-weight:700;margin:0 0 2px}
+.card .sent{margin:0 0 2px}
+.card .sep{margin:8px 0;border:0;border-top:1px solid #edf0f4}
+.card a{color:#1a4fb0}
+.ver{margin-top:12px;font-size:12px;color:#8a93a3}
+kbd{display:inline-block;padding:0 5px;border:1px solid #cfd5de;border-bottom-width:2px;border-radius:4px;background:#fff;font-family:inherit;font-size:12px}
+noscript p{margin:0;padding:14px 16px;background:#fff9e8}
+/* ---- せまい画面：内容は、一覧の上に重ねて出す ---- */
+@media (max-width:1099px){
+  .side{flex-basis:200px}
+  .list{flex:1 1 auto}
+  .detail{display:none}
+  body.showd .list{display:none}
+  body.showd .detail{display:block}
+  .back{display:inline-block}
+  .prog{display:none}
+}
+@media print{body{overflow:visible;display:block}.side,.top .search{display:none}.items,.detail{overflow:visible}}
+</style></head><body>
+<header class="top">
+  <div class="brand"><div class="logo">請</div><div style="min-width:0"><div class="t1">請求メール 未処理チェック</div><div class="t2" id="sub"></div></div></div>
+  <div class="prog"><div class="progt"><span>やること</span><span id="progn"></span></div><div class="bar"><i id="bar"></i></div></div>
+  <div class="search" id="sbox"><input id="q" type="text" autocomplete="off" placeholder="さがす（差出人・件名・ファイル名など）" aria-label="さがす"><button id="qx" type="button" title="さがす文字を消す" aria-label="さがす文字を消す">×</button></div>
+</header>
+<div class="alert" id="alert" hidden></div>
+<noscript><p>この画面を表示できません（ブラウザーの設定で、スクリプトが止められています）。同じフォルダにある、名前の終わりが「_表.html」の一覧か、CSV を開いてください。</p></noscript>
+<div class="body">
+  <nav class="side" id="side" aria-label="分類"></nav>
+  <section class="list" aria-label="メールの一覧">
+    <div class="lhead">
+      <h2><span id="ltitle"></span><small id="lcount"></small></h2>
+      <p class="lhint" id="lhint"></p>
+      <div class="ltools">
+        <label>並び順 <select id="sort"><option value="rank">大事な順</option><option value="new">新しい順</option><option value="old">古い順</option><option value="from">差出人の順</option></select></label>
+        <label><input type="checkbox" id="hide"> 確認したメールをかくす</label>
+      </div>
+      <p class="other" id="other" hidden></p>
+    </div>
+    <div class="items" id="items" tabindex="0"></div>
+  </section>
+  <section class="detail" id="detail" aria-label="メールの内容"></section>
+</div>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>
+(function () {
+  'use strict';
+  var D = JSON.parse(document.getElementById('data').textContent);
+  var meta = D.meta || {}, states = D.states || [], rows = D.rows || [];
+  var GROUPS = [
+    { id: 'todo', label: 'やること', hint: '人の確認が必要なメールです。上から順に見てください。' },
+    { id: 'maybe', label: '念のため見る', hint: 'もれかもしれないメールと、請求書かもしれないメールです。時間のあるときに見てください。' },
+    { id: 'ok', label: '問題なし', hint: '何もしなくてよいメールです。' }
+  ];
+  var stBy = {};
+  states.forEach(function (s, i) { s.i = i; stBy[s.name] = s; });
+  function norm(t) { t = String(t == null ? '' : t); try { t = t.normalize('NFKC'); } catch (e) { } return t.toLowerCase(); }
+  rows.forEach(function (r, i) {
+    r.i = i;
+    if (!stBy[r.st]) { var ns = { name: r.st, label: r.st || '（なし）', group: 'maybe', kind: 'gray', todo: '', i: states.length }; states.push(ns); stBy[r.st] = ns; }
+    r.s = stBy[r.st];
+    r.key = r.key || ('n' + r.no);
+    r.text = norm([r.from, r.subj, r.att, r.why, r.sf, r.cp, r.fo, r.cat, r.st, r.s.label, r.mt].join('\n'));
+  });
+
+  // ---- 「確認した」の印（この画面だけのメモ。ブラウザーに覚えさせる）
+  var LS = 'seikyuWatchDone.v1', done = {}, lsOk = true;
+  try {
+    done = JSON.parse(window.localStorage.getItem(LS) || '{}') || {};
+    var limit = Date.now() - 200 * 86400000, changed = false;
+    Object.keys(done).forEach(function (k) { if (!(done[k] > limit)) { delete done[k]; changed = true; } });
+    if (changed) { window.localStorage.setItem(LS, JSON.stringify(done)); }
+  } catch (e) { done = {}; lsOk = false; }
+  function isDone(r) { return !!done[r.key]; }
+  function setDone(r, on) {
+    if (on) { done[r.key] = Date.now(); } else { delete done[r.key]; }
+    try { window.localStorage.setItem(LS, JSON.stringify(done)); } catch (e) { lsOk = false; }
+  }
+
+  var view = 'g:todo', query = '', sortBy = 'rank', hideDone = false, sel = -1, shown = [];
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) { e.className = cls; } if (text != null) { e.textContent = text; } return e; }
+  function inView(r, v) {
+    if (v === 'all') { return true; }
+    if (v.slice(0, 2) === 'g:') { return r.s.group === v.slice(2); }
+    return r.st === v.slice(2);
+  }
+  function viewInfo(v) {
+    if (v === 'all') { return { title: 'すべてのメール', hint: '調べたメールのうち、一覧に出しているすべてです。' }; }
+    if (v.slice(0, 2) === 'g:') { for (var i = 0; i < GROUPS.length; i++) { if (GROUPS[i].id === v.slice(2)) { return { title: GROUPS[i].label, hint: GROUPS[i].hint }; } } }
+    var s = stBy[v.slice(2)]; return { title: s ? s.label : v.slice(2), hint: s ? s.todo : '' };
+  }
+  function count(v, onlyLeft) { var n = 0; for (var i = 0; i < rows.length; i++) { if (inView(rows[i], v) && !(onlyLeft && isDone(rows[i]))) { n++; } } return n; }
+
+  // ---- 左：分類
+  function navButton(v, label, cls, group) {
+    var total = count(v, false), left = count(v, true);
+    var b = el('button', 'nav ' + cls + (v === view ? ' on' : '') + (total === 0 ? ' zero' : ''));
+    b.type = 'button';
+    if (cls.indexOf('grp') >= 0) { b.appendChild(el('span', 'dot')); }
+    b.appendChild(el('span', 'lb', label));
+    var ct = el('span', 'ct');
+    if (group === 'ok' || v === 'all') { ct.textContent = String(total); }
+    else if (total > 0 && left === 0) { ct.textContent = '✔'; ct.title = total + ' 件すべて確認しました'; }
+    else { ct.textContent = String(left); if (left > 0) { ct.className += ' left'; } if (left !== total) { ct.title = total + ' 件のうち、残り ' + left + ' 件'; } }
+    b.appendChild(ct);
+    b.onclick = function () { setView(v); };
+    return b;
+  }
+  function renderSide() {
+    var side = $('side'); side.textContent = '';
+    var home = el('button', 'nav home' + (sel < 0 ? ' cur' : ''), null);
+    home.type = 'button'; home.appendChild(el('span', 'lb', '結果のまとめ')); home.onclick = function () { sel = -1; document.body.classList.add('showd'); refresh(); };
+    side.appendChild(home);
+    GROUPS.forEach(function (g) {
+      var box = el('div', 'g-' + g.id);
+      box.appendChild(navButton('g:' + g.id, g.label, 'grp', g.id));
+      states.forEach(function (s) {
+        if (s.group !== g.id) { return; }
+        if (count('s:' + s.name, false) === 0) { return; }
+        box.appendChild(navButton('s:' + s.name, s.label, 'sub', g.id));
+      });
+      side.appendChild(box);
+    });
+    var all = navButton('all', 'すべてのメール', 'grp', 'all'); side.appendChild(all);
+    var foot = el('div', 'sidefoot');
+    foot.appendChild(el('div', null, '数字は、まだ確認していない件数です。'));
+    if (meta.table) { var a = el('a', null, '表で見る（前の画面）'); a.href = encodeURIComponent(meta.table); a.target = '_blank'; a.rel = 'noopener'; var d = el('div'); d.style.marginTop = '6px'; d.appendChild(a); foot.appendChild(d); }
+    side.appendChild(foot);
+  }
+
+  // ---- 上：やることの残り
+  function renderProg() {
+    var total = count('g:todo', false), left = count('g:todo', true);
+    $('progn').textContent = '';
+    if (total === 0) { $('progn').appendChild(el('b', null, 'ありません')); $('bar').style.width = '100%'; return; }
+    $('progn').appendChild(el('span', null, '残り '));
+    $('progn').appendChild(el('b', null, String(left)));
+    $('progn').appendChild(el('span', null, ' 件 ／ ' + total + ' 件'));
+    $('bar').style.width = Math.round((total - left) * 100 / total) + '%';
+  }
+
+  // ---- まん中：一覧
+  function compute() {
+    var q = norm(query).trim(), out = [], i, r;
+    for (i = 0; i < rows.length; i++) {
+      r = rows[i];
+      if (!inView(r, view)) { continue; }
+      if (q && r.text.indexOf(q) < 0) { continue; }
+      if (hideDone && isDone(r) && r.i !== sel) { continue; }
+      out.push(r);
+    }
+    if (sortBy === 'new') { out.sort(function (a, b) { return a.dt < b.dt ? 1 : a.dt > b.dt ? -1 : a.i - b.i; }); }
+    else if (sortBy === 'old') { out.sort(function (a, b) { return a.dt > b.dt ? 1 : a.dt < b.dt ? -1 : a.i - b.i; }); }
+    else if (sortBy === 'from') { out.sort(function (a, b) { var c = String(a.from).localeCompare(String(b.from), 'ja'); return c !== 0 ? c : (a.dt < b.dt ? 1 : a.dt > b.dt ? -1 : a.i - b.i); }); }
+    return out;
+  }
+  function shortDate(dt) { var m = /^\d{4}\/(\d\d\/\d\d \d\d:\d\d)$/.exec(String(dt)); return m ? m[1] : String(dt); }
+  function renderList() {
+    var info = viewInfo(view), box = $('items'), q = norm(query).trim();
+    shown = compute();
+    $('ltitle').textContent = info.title;
+    $('lcount').textContent = shown.length + ' 件' + (q ? '（「' + query.trim() + '」でさがした結果）' : '');
+    $('lhint').textContent = (view.slice(0, 2) === 's:') ? '' : info.hint;
+    var other = $('other'); other.textContent = ''; other.hidden = true;
+    if (q && view !== 'all') {
+      var n = 0; for (var i = 0; i < rows.length; i++) { if (rows[i].text.indexOf(q) >= 0) { n++; } }
+      if (n > shown.length) { var ob = el('button', null, 'すべてのメールからさがす（' + n + ' 件）'); ob.type = 'button'; ob.onclick = function () { setView('all'); }; other.appendChild(ob); other.hidden = false; }
+    }
+    box.textContent = '';
+    if (shown.length === 0) {
+      var em = el('div', 'empty'), total = count(view, false);
+      if (q) { em.appendChild(el('b', null, '「' + query.trim() + '」に合うメールは、ありません。')); em.appendChild(el('span', null, '文字を短くするか、左の「すべてのメール」でさがしてください。')); }
+      else if (total > 0) { em.appendChild(el('span', 'big', '✔')); em.appendChild(el('b', null, 'この分類のメールは、すべて確認しました。')); em.appendChild(el('span', null, '「確認したメールをかくす」を外すと、もう一度見られます。')); }
+      else if (view === 'g:todo') { em.appendChild(el('span', 'big', '✔')); em.appendChild(el('b', null, '人の確認が必要なメールは、ありません。')); em.appendChild(el('span', null, '左の「念のため見る」も、時間のあるときに見てください。')); }
+      else { em.appendChild(el('b', null, 'この分類のメールは、ありません。')); }
+      box.appendChild(em);
+      return;
+    }
+    var frag = document.createDocumentFragment();
+    shown.forEach(function (r) {
+      var it = el('div', 'it' + (r.i === sel ? ' sel' : '') + (isDone(r) ? ' done' : ''));
+      it.setAttribute('data-i', String(r.i));
+      var ck = el('button', 'ck' + (isDone(r) ? ' on' : ''), '✔'); ck.type = 'button';
+      ck.title = isDone(r) ? '「確認した」の印を外す' : '「確認した」の印を付ける（この画面だけのメモです）';
+      ck.setAttribute('aria-label', ck.title);
+      ck.onclick = function (ev) { ev.stopPropagation(); toggleDone(r); };
+      it.appendChild(ck);
+      var b = el('div', 'itb'), r1 = el('div', 'r1');
+      r1.appendChild(el('span', 'b k-' + r.s.kind, r.s.label));
+      r1.appendChild(el('span', 'from', r.from || '（差出人なし）'));
+      r1.appendChild(el('span', 'dt', shortDate(r.dt)));
+      b.appendChild(r1);
+      b.appendChild(el('div', 'r2', r.subj || '（件名なし）'));
+      b.appendChild(el('div', 'r3', r.att ? '添付：' + r.att : (r.why || '')));
+      it.appendChild(b);
+      it.onclick = function () { select(r.i, true); };
+      frag.appendChild(it);
+    });
+    box.appendChild(frag);
+  }
+
+  // ---- 右：内容
+  function field(box, name, value, asList) {
+    value = String(value == null ? '' : value).trim();
+    if (!value) { return; }
+    var f = el('div', 'f'); f.appendChild(el('div', 'k', name));
+    var v = el('div', 'v');
+    var parts = asList ? value.split(/\s+[\/／]\s+/).filter(function (x) { return x; }) : [];
+    if (parts.length > 1) { var ul = el('ul'); parts.forEach(function (p) { ul.appendChild(el('li', null, p)); }); v.appendChild(ul); }
+    else { v.textContent = value; }
+    f.appendChild(v); box.appendChild(f);
+  }
+  function renderOverview(d) {
+    var ov = el('div', 'ov');
+    var bar = el('div', 'dbar'); var bk = el('button', 'sbtn back', '一覧を見る →'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(el('span', 'sp')); bar.appendChild(bk); ov.appendChild(bar);
+    ov.appendChild(el('h2', null, '結果のまとめ'));
+    ov.appendChild(el('p', 'lead', meta.lead || ''));
+    var tiles = el('div', 'tiles');
+    [['todo', 'やること', '人の確認が必要なメール'], ['maybe', '念のため見る', 'もれかも・請求書かも'], ['ok', '問題なし', '何もしなくてよいメール']].forEach(function (t) {
+      var total = count('g:' + t[0], false), left = count('g:' + t[0], true);
+      var b = el('button', 'tile g-' + t[0]); b.type = 'button';
+      var n = el('span', 'n', String(t[0] === 'ok' ? total : left)); n.appendChild(el('small', null, ' 件' + (t[0] !== 'ok' && left !== total ? '（全部で ' + total + ' 件）' : '')));
+      b.appendChild(n); b.appendChild(el('span', 'l', t[1])); b.appendChild(el('span', 'd', t[2]));
+      b.onclick = function () { setView('g:' + t[0]); document.body.classList.remove('showd'); };
+      tiles.appendChild(b);
+    });
+    ov.appendChild(tiles);
+    var res = el('div', 'card res'); res.appendChild(el('h3', null, '今回ツールがしたこと'));
+    if (meta.copy) {
+      var sents = [], buf = '', depth = 0, ch, ci;
+      for (ci = 0; ci < meta.copy.length; ci++) { ch = meta.copy.charAt(ci); buf += ch; if (ch === '（') { depth++; } else if (ch === '）') { depth = Math.max(0, depth - 1); } else if (ch === '。' && depth === 0) { sents.push(buf); buf = ''; } }
+      if (buf) { sents.push(buf); }
+      sents.forEach(function (t, k) { res.appendChild(el('p', k === 0 ? 'big' : 'sent', t)); });
+      res.appendChild(el('hr', 'sep'));
+    }
+    var ul = el('ul'); (meta.notes || []).forEach(function (t) { if (t) { ul.appendChild(el('li', null, t)); } }); res.appendChild(ul);
+    ov.appendChild(res);
+    var how = el('div', 'card'); how.appendChild(el('h3', null, 'この画面の使い方'));
+    var ol = el('ol');
+    ['左で分類をえらぶと、まん中にメールが並びます。まずは「やること」を上から見てください。',
+      'メールをえらぶと、右に「やること」と、ツールがそう判断したわけが出ます。',
+      '「メールを Outlook で開く」で、そのメールが開きます（はじめに 1 回だけ「リンクを使えるようにする.bat」が必要です）。',
+      '見終わったメールは「確認した」を押すと、うすくなり、残りの件数が減ります。この印は、このパソコンのこの画面だけのメモです。Outlook のメールは変わりません。'
+    ].forEach(function (t) { ol.appendChild(el('li', null, t)); });
+    how.appendChild(ol);
+    var kp = el('p', 'tip'); kp.textContent = 'キーボード：↑↓ で前後のメール、スペースで「確認した」、Enter でメールを開く。';
+    how.appendChild(kp);
+    if (!lsOk) { how.appendChild(el('p', 'tip', '※ このブラウザーでは「確認した」の印を覚えておけません。画面を閉じると、印は消えます。')); }
+    ov.appendChild(how);
+    var fl = el('div', 'card'); fl.appendChild(el('h3', null, 'ほかの見かた'));
+    var ful = el('ul');
+    if (meta.table) { var li = el('li'); var a = el('a', null, '表で見る（前の画面）'); a.href = encodeURIComponent(meta.table); a.target = '_blank'; a.rel = 'noopener'; li.appendChild(a); li.appendChild(document.createTextNode('：全部を 1 枚の表で見たいとき')); ful.appendChild(li); }
+    if (meta.csv) { ful.appendChild(el('li', null, 'Excel で見るとき：同じフォルダの「' + meta.csv + '」')); }
+    fl.appendChild(ful); ov.appendChild(fl);
+    ov.appendChild(el('div', 'ver', (meta.made ? meta.made + ' に作成' : '') + (meta.version ? '　版 ' + meta.version : '')));
+    d.appendChild(ov);
+  }
+  function renderDetail() {
+    var d = $('detail'); d.textContent = ''; d.scrollTop = 0;
+    if (sel < 0) { renderOverview(d); return; }
+    var r = rows[sel], pos = -1, i;
+    for (i = 0; i < shown.length; i++) { if (shown[i].i === sel) { pos = i; break; } }
+    var bar = el('div', 'dbar');
+    var bk = el('button', 'sbtn back', '← 一覧にもどる'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(bk);
+    var pv = el('button', 'sbtn', '↑ 前のメール'); pv.type = 'button'; pv.disabled = pos <= 0; pv.onclick = function () { move(-1); }; bar.appendChild(pv);
+    var nx = el('button', 'sbtn', '↓ 次のメール'); nx.type = 'button'; nx.disabled = pos < 0 || pos >= shown.length - 1; nx.onclick = function () { move(1); }; bar.appendChild(nx);
+    if (pos >= 0) { bar.appendChild(el('span', null, (pos + 1) + ' ／ ' + shown.length + ' 件')); }
+    bar.appendChild(el('span', 'sp'));
+    if (r.no) { bar.appendChild(el('span', null, '番号 ' + r.no)); }
+    d.appendChild(bar);
+    d.appendChild(el('span', 'b k-' + r.s.kind, r.s.label));
+    d.appendChild(el('h2', 'dtitle', r.subj || '（件名なし）'));
+    var m = el('div', 'dmeta');
+    m.appendChild(el('span', null, r.from || '（差出人なし）'));
+    if (r.dt) { m.appendChild(el('span', null, r.dt)); }
+    if (r.fo) { m.appendChild(el('span', null, 'フォルダ：' + r.fo)); }
+    d.appendChild(m);
+    var td = el('div', 'todo k-' + r.s.kind);
+    td.appendChild(el('h3', null, r.s.group === 'ok' ? 'やること：なし' : 'やること'));
+    td.appendChild(el('p', null, r.s.todo || 'メールを開いて、確かめてください。'));
+    d.appendChild(td);
+    var acts = el('div', 'acts');
+    if (r.href && /^seikyumail:[0-9A-Fa-f]{16,2000}(\.[0-9A-Fa-f]{16,4000})?$/.test(r.href)) {
+      var a = el('a', 'btn pri', 'メールを Outlook で開く'); a.href = r.href; a.id = 'openmail'; acts.appendChild(a);
+    }
+    var on = isDone(r);
+    var cb = el('button', 'btn' + (on ? ' okon' : ''), on ? '✔ 確認した（押すと外す）' : '確認した にする'); cb.type = 'button'; cb.onclick = function () { toggleDone(r); };
+    acts.appendChild(cb);
+    d.appendChild(acts);
+    if (r.no) { d.appendChild(el('p', 'tip', 'メールが開かないときは、「メールを開く.bat」を実行して、番号 ' + r.no + ' を入れてください。')); }
+    var fs = el('div', 'fields');
+    field(fs, 'ツールが見たところ', r.why, true);
+    field(fs, '添付ファイル', r.att, true);
+    field(fs, 'コピー先', r.cp, false);
+    field(fs, '保存先のファイル', r.sf, true);
+    field(fs, '人の処理', r.hum, false);
+    field(fs, 'ツールの見立て', r.mt, false);
+    field(fs, '分類項目', r.cat, false);
+    if (fs.childNodes.length > 0) { d.appendChild(fs); }
+  }
+
+  // ---- 動き
+  function refresh() { renderSide(); renderProg(); renderList(); renderDetail(); }
+  function setView(v) { view = v; sel = -1; refresh(); $('items').scrollTop = 0; }
+  function select(i, narrowOpen) {
+    var wasHome = sel < 0;
+    sel = i;
+    if (wasHome) { renderSide(); }
+    if (narrowOpen) { document.body.classList.add('showd'); }
+    var its = $('items').children, k;
+    for (k = 0; k < its.length; k++) { if (its[k].getAttribute('data-i') === String(i)) { its[k].classList.add('sel'); if (its[k].scrollIntoView) { its[k].scrollIntoView({ block: 'nearest' }); } } else { its[k].classList.remove('sel'); } }
+    renderDetail();
+  }
+  function move(step) {
+    if (shown.length === 0) { return; }
+    var pos = -1, i; for (i = 0; i < shown.length; i++) { if (shown[i].i === sel) { pos = i; break; } }
+    var np = pos < 0 ? (step > 0 ? 0 : shown.length - 1) : pos + step;
+    if (np < 0 || np >= shown.length) { return; }
+    select(shown[np].i, document.body.classList.contains('showd'));
+  }
+  function toggleDone(r) {
+    setDone(r, !isDone(r));
+    var top = $('items').scrollTop;
+    renderSide(); renderProg(); renderList(); renderDetail();
+    $('items').scrollTop = top;
+  }
+  $('q').addEventListener('input', function () { query = this.value; $('sbox').className = 'search' + (query ? ' has' : ''); renderList(); if (sel >= 0) { renderDetail(); } });
+  $('qx').onclick = function () { $('q').value = ''; query = ''; $('sbox').className = 'search'; renderList(); if (sel >= 0) { renderDetail(); } $('q').focus(); };
+  $('sort').onchange = function () { sortBy = this.value; renderList(); if (sel >= 0) { renderDetail(); } };
+  $('hide').onchange = function () { hideDone = this.checked; renderList(); if (sel >= 0) { renderDetail(); } };
+  document.addEventListener('keydown', function (ev) {
+    var t = ev.target, tag = t && t.tagName ? t.tagName.toLowerCase() : '';
+    if (ev.key === 'Escape') { if (tag === 'input' && query) { $('qx').onclick(); } else if (document.body.classList.contains('showd')) { document.body.classList.remove('showd'); } return; }
+    if (tag === 'input' || tag === 'select' || tag === 'textarea') { return; }
+    if (ev.ctrlKey || ev.altKey || ev.metaKey) { return; }
+    if (ev.key === 'ArrowDown' || ev.key === 'j') { ev.preventDefault(); move(1); }
+    else if (ev.key === 'ArrowUp' || ev.key === 'k') { ev.preventDefault(); move(-1); }
+    else if (ev.key === ' ' || ev.key === 'Spacebar') { if (sel >= 0 && tag !== 'button' && tag !== 'a') { ev.preventDefault(); toggleDone(rows[sel]); } }
+    else if (ev.key === 'Enter') { if (sel >= 0 && tag !== 'button' && tag !== 'a') { var a = $('openmail'); if (a) { ev.preventDefault(); a.click(); } } }
+    else if (ev.key === '/') { ev.preventDefault(); $('q').focus(); }
+  });
+
+  // ---- はじめの表示
+  $('sub').textContent = meta.sub || '';
+  if (meta.fatal) { var al = $('alert'); al.hidden = false; al.textContent = '※ ' + meta.fatal + '　最後まで調べられていません。ここに出ているのは、止まるまでの分です。Outlook を開き直して、もう一度実行してください。'; }
+  // アプリの窓（アドレスバーのない窓）で開いたときに、窓が小さければ、画面いっぱいに広げる（ふつうのタブでは何も起きない）
+  try { if (window.outerWidth && window.outerWidth < 1200 && window.screen && window.screen.availWidth >= 1200) { window.moveTo(0, 0); window.resizeTo(window.screen.availWidth, window.screen.availHeight); } } catch (e) { }
+  document.body.classList.add('showd');
+  refresh();
+})();
+</script>
+</body></html>
+'@
+    $page = $page.Replace('/*DATA*/', $data)
+    [System.IO.File]::WriteAllText($HtmlPath, $page, (New-Object System.Text.UTF8Encoding($true)))
+}
+# ==== 未処理チェックの画面（アプリのような画面） ここまで ====
+# 一覧の画面を開く。$AppWindow が $true のときは、Edge の「アプリの窓」（アドレスバーやタブのない窓）で開く。できないときは、いつものブラウザーで開く
+function Open-ResultPage {
+    param([string]$Path, [bool]$AppWindow = $false)
+    if ($AppWindow) {
+        try {
+            $pageUri = ([System.Uri]$Path).AbsoluteUri
+            if ($pageUri -like 'file:*') {
+                Start-Process -FilePath 'msedge.exe' -ArgumentList ('--app=' + $pageUri) -ErrorAction Stop
+                return
+            }
+        } catch { }
+    }
+    try { Start-Process -FilePath $Path } catch { }
+}
 function Write-Report {
-    param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @(), $TopRows = @(), [string]$TopTitle = '', [string[]]$TopCols = @(), $TopBoxes = @(), [string[]]$CsvExtra = @())
+    param($Rows, [string]$HtmlPath, [string]$CsvPath, [string]$Title, [string]$Note, [string[]]$Cols = @(), $TopRows = @(), [string]$TopTitle = '', [string[]]$TopCols = @(), $TopBoxes = @(), [string[]]$CsvExtra = @(), [string]$IdsPath = '')
     $cols = @($Cols)
     if ($cols.Count -eq 0) { $cols = @('人の処理', '判定', '理由', '受信日時', '差出人', '件名', '分類項目', 'フラグ', '請求日', 'コピー先', '格納先', '添付ファイル', '格納するファイル名', '結果') }
     # メールを開くための番号（メールの行に、上から順に付ける）
@@ -2377,7 +2962,9 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
     }
     # 番号と、Outlook での場所を、一覧と同じ名前の .ids ファイルに控える
     if ($hasNo) {
-        try { [System.IO.File]::WriteAllLines([IO.Path]::ChangeExtension($HtmlPath, '.ids'), $idLines.ToArray(), (New-Object System.Text.UTF8Encoding($false))) } catch { }
+        $idsOut = $IdsPath
+        if (-not $idsOut) { $idsOut = [IO.Path]::ChangeExtension($HtmlPath, '.ids') }
+        try { [System.IO.File]::WriteAllLines($idsOut, $idLines.ToArray(), (New-Object System.Text.UTF8Encoding($false))) } catch { }
     }
     # 使い方（たたんでおく）
     [void]$sb.Append('<details class="help"><summary>この画面の使い方（メールの開き方・絞り込み・さがす・並べ替え）</summary><ul>')
@@ -4982,6 +5569,7 @@ else {
             }
             $htmlPath = Join-Path $logDir ("未処理チェック_$stamp.html")
             $csvPath  = Join-Path $logDir ("未処理チェック_$stamp.csv")
+            $tablePath = Join-Path $logDir ("未処理チェック_${stamp}_表.html")
             # 上の説明（1 行目が見出し、2 行目からは箇条書き）
             $wLines = @()
             $wLines += "$($since.ToString('yyyy/MM/dd')) 以降に受信したメール $count 件を調べました。" + $wCopyNote
@@ -4995,7 +5583,15 @@ else {
             if (@($wIgnore).Count -gt 0) { $wLines += "請求書ではないとわかったメールは、人が Outlook で分類項目「$($wIgnore -join '」「')」を付けると、次から上の表に出なくなります（今は $($wIgn.Count) 件。ツールは付けません）。" }
             if ($fatal) { $wLines[0] = "※ $fatal 最後まで調べられていません。ここまでの分です。" + $wLines[0] }
             $wNote = ($wLines -join "`n")
-            Write-Report $wSorted $htmlPath $csvPath '未処理チェック：人の確認が必要な請求メール' $wNote @('確認', '人の処理', '見立て', '受信日時', '差出人', '件名', '添付ファイル', '理由', '保存先のファイル', 'フォルダ', '分類項目') $wHot $wHotTitle $wHotCols $wBoxes @('コピー先', '判定', '請求日', '優先度', '保存', 'フラグ', '照合', '控えの分類項目')
+            Write-Report $wSorted $tablePath $csvPath '未処理チェック：人の確認が必要な請求メール' $wNote @('確認', '人の処理', '見立て', '受信日時', '差出人', '件名', '添付ファイル', '理由', '保存先のファイル', 'フォルダ', '分類項目') $wHot $wHotTitle $wHotCols $wBoxes @('コピー先', '判定', '請求日', '優先度', '保存', 'フラグ', '照合', '控えの分類項目') -IdsPath ([IO.Path]::ChangeExtension($htmlPath, '.ids'))
+            # ふだん開く画面（左に分類、まん中に一覧、右に内容）
+            $wAppNotes = @('ツールは、PDF の保存、分類項目やフラグの変更をしていません。元のメールは変えていません。', '「人が処理済み」かどうかは、人の控えのフォルダに同じメールがあるかどうかで見ています。')
+            if ($scRoot) { $wAppNotes += "保存もれは、保存先のフォルダ（$scRoot）と突き合わせて調べました。" }
+            else { $wAppNotes += '保存先のフォルダの場所がわからないので、保存もれは調べていません（調べるときは、system\config.json の "Check" の "StorageFolder" に場所を書いてください）。' }
+            if (@($wIgnore).Count -gt 0) { $wAppNotes += "請求書ではないとわかったメールは、人が Outlook で分類項目「$($wIgnore -join '」「')」を付けると、次から「やること」「念のため見る」に出なくなります（ツールは付けません）。" }
+            $wAppSub = "$((Get-Date).ToString('yyyy/MM/dd HH:mm')) に実行　・　$($since.ToString('yyyy/MM/dd')) 以降のメール $count 件"
+            $wAppLead = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメール $count 件を調べました。"
+            Write-WatchApp -Rows $wSorted -HtmlPath $htmlPath -TableName ([IO.Path]::GetFileName($tablePath)) -CsvName ([IO.Path]::GetFileName($csvPath)) -Sub $wAppSub -Lead $wAppLead -CopyNote $wCopyNote -Notes $wAppNotes -Fatal ([string]$fatal) -TagMode ($HumanDoneCategories.Count -gt 0) -Version $ToolVersion
             Write-Host ''
             Write-Host '================ 未処理チェック ================'
             if ($fatal) {
@@ -5040,7 +5636,9 @@ else {
             Write-Host ''
             Write-Host "一覧 : $htmlPath"
             Write-Host ("かかった時間 : " + (Format-Elapsed (Get-ElapsedSeconds)))
-            try { Start-Process -FilePath $htmlPath } catch { }
+            $wAppWin = $true
+            try { if ($Config.Watch -and ($Config.Watch.PSObject.Properties.Name -contains 'AppWindow')) { $wAppWin = [bool]$Config.Watch.AppWindow } } catch { }
+            Open-ResultPage $htmlPath $wAppWin
             Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ns) } catch { }
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($outlook) } catch { }

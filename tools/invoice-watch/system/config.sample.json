@@ -196,7 +196,8 @@
     "AutoCopy": true,
     "AskBeforeCopy": true,
     "IgnoreCategories": ["確認済"],
-    "CheckStorage": true
+    "CheckStorage": true,
+    "AppWindow": true
   },
   "Reset": {
     "AllItems": false
