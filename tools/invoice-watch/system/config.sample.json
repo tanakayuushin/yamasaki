@@ -197,7 +197,9 @@
     "AskBeforeCopy": true,
     "IgnoreCategories": ["確認済"],
     "CheckStorage": true,
-    "AppWindow": true
+    "AppWindow": true,
+    "LinkFolderName": "リンクの請求書",
+    "CheckFolderName": "要確認"
   },
   "Reset": {
     "AllItems": false
