@@ -1,5 +1,5 @@
 @echo off
 cd /d "%~dp0"
-rem Watch (read only): list invoice mails that people have not handled yet, and possible copy/storage gaps
+rem Watch: copy invoice mails that people have not handled yet (after asking), and list mails people should check. No PDF is saved.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0system\Process-InvoiceMails.ps1" -Watch %*
 pause

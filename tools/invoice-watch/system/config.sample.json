@@ -193,6 +193,8 @@
   },
   "Watch": {
     "MonthsBack": 2,
+    "AutoCopy": true,
+    "AskBeforeCopy": true,
     "IgnoreCategories": ["確認済"],
     "CheckStorage": true
   },
