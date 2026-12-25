@@ -4,7 +4,7 @@
 
   python3 inject_cells.py 入力 出力 シート名 値.json
 
-  値.json は {"B3": "土木", "M3": 1000000, ...} の形。数値は数値セル、それ以外は文字列セルになる。
+  値.json は {"B3": "土木", "M3": 1000000, ...} の形。数値は数値セル、それ以外は文字列セル、null はセル削除。
 """
 import json
 import re
@@ -35,6 +35,10 @@ def inject(src, out, sheet_name, values):
     for ref, val in values.items():
         mm = re.match(r"([A-Z]+)(\d+)$", ref)
         col, rownum = mm.group(1), int(mm.group(2))
+        if val is None:
+            # null → セルを削除（値も書式も無い状態にする）
+            xml = re.sub(r'<c r="%s"(?: [a-z]+="[^"]*")*\s*(?:/>|>.*?</c>)' % ref, "", xml, count=1, flags=re.S)
+            continue
         if isinstance(val, (int, float)) and not isinstance(val, bool):
             new_inner = "<v>%s</v>" % val
             new_attr = ""

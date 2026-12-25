@@ -260,7 +260,7 @@ Private Sub Consolidate(ByVal extraKeyCols As String)
                 If colMail > 0 Then
                     If Len(Trim$(CStr(out(idx, colPerson)))) = 0 And Len(Trim$(CStr(src(r, colPerson)))) > 0 Then
                         out(idx, colPerson) = src(r, colPerson)
-                        out(idx, colMail) = src(r, colMail)
+                        If Len(Trim$(CStr(src(r, colMail)))) > 0 Then out(idx, colMail) = src(r, colMail)
                     End If
                 End If
                 For c = 1 To nCols
@@ -349,8 +349,12 @@ Private Sub Consolidate(ByVal extraKeyCols As String)
         Dim nBefore As Long
         nBefore = wb.Worksheets.Count
         wsSrc.Copy After:=wsSrc
-        Set wsOut = ActiveSheet            ' Copy 直後は複製されたシートがアクティブになる
-        If wb.Worksheets.Count = nBefore Or wsOut Is wsSrc Then
+        Set wsOut = Nothing
+        On Error Resume Next
+        Set wsOut = wb.Sheets(wsSrc.Index + 1)      ' 複製は元シートの直後に入る
+        On Error GoTo Failed
+        If wsOut Is Nothing Then Set wsOut = ActiveSheet
+        If wb.Worksheets.Count = nBefore Or wsOut Is wsSrc Or TypeName(wsOut) <> "Worksheet" Then
             Application.ScreenUpdating = True
             MsgBox "「" & OUTPUT_SHEET & "」シートの作成に失敗したため中止しました。", vbCritical
             Exit Sub
@@ -374,12 +378,17 @@ Private Sub Consolidate(ByVal extraKeyCols As String)
     Dim colMap() As Long
     ReDim colMap(1 To nCols)
     Dim oc As Long
+    Dim usedOut() As Boolean, cc2 As Long
+    ReDim usedOut(1 To UBound(ohdr, 2))
     For c = 1 To nCols
         If Len(HeaderText(hdr(1, c))) > 0 Then
             For oc = 1 To UBound(ohdr, 2)
-                If HeaderText(ohdr(1, oc)) = HeaderText(hdr(1, c)) Then
-                    colMap(c) = oFirst + oc - 1
-                    Exit For
+                If Not usedOut(oc) Then
+                    If HeaderText(ohdr(1, oc)) = HeaderText(hdr(1, c)) Then
+                        colMap(c) = oFirst + oc - 1
+                        usedOut(oc) = True
+                        Exit For
+                    End If
                 End If
             Next oc
         End If
@@ -427,7 +436,7 @@ Private Sub Consolidate(ByVal extraKeyCols As String)
 
     ' データ行の高さを標準的な高さ（出力シートのデータ行で最も多い高さ）に揃える
     Dim baseHeight As Double
-    baseHeight = TypicalRowHeight(wsOut, HEADER_ROW + 1, oLastRow)
+    baseHeight = TypicalRowHeight(wsOut, HEADER_ROW + 1, oLastRow + 20)
     If baseHeight > 0 Then wsOut.Range(wsOut.Rows(HEADER_ROW + 1), wsOut.Rows(oLastRow)).RowHeight = baseHeight
 
     ' 集約結果を列ごとに書き込む（出力シートに無い列は書かない）
@@ -437,6 +446,9 @@ Private Sub Consolidate(ByVal extraKeyCols As String)
         If colMap(c) > 0 Then
             For r = 1 To outCount
                 colVals(r, 1) = out(ord(r), c)
+                If VarType(colVals(r, 1)) = vbString Then
+                    If Left$(colVals(r, 1), 1) = "=" Then colVals(r, 1) = "'" & colVals(r, 1)
+                End If
             Next r
             wsOut.Range(wsOut.Cells(HEADER_ROW + 1, colMap(c)), wsOut.Cells(HEADER_ROW + outCount, colMap(c))).Value = colVals
         End If
@@ -490,6 +502,7 @@ Private Sub Consolidate(ByVal extraKeyCols As String)
         If needFit(r) Then wsOut.Rows(HEADER_ROW + r).AutoFit
     Next r
 
+    wb.Activate
     wsOut.Activate
     wsOut.Cells(HEADER_ROW, oFirst).Select
     Application.ScreenUpdating = True
@@ -597,7 +610,7 @@ End Function
 Private Function BuildBreakdown(ByVal packed As String, ByVal singleVal As Variant) As Variant
     Dim lines() As String, i As Long, j As Long, p As Long
     Dim raw As String, parts As Variant
-    Dim label As String, amount As Double, ok As Boolean
+    Dim label As String, amount As Double, ok As Boolean, suffix As String
     Dim total As Double, hasAny As Boolean, nItems As Long, nWorks As Long
     Dim result As String
 
@@ -622,7 +635,13 @@ Private Function BuildBreakdown(ByVal packed As String, ByVal singleVal As Varia
             p = InStr(lines(i), Chr(2))
             raw = Trim$(Mid$(lines(i), p + 1))
             If Len(raw) > 0 Then
-                If IsNumeric(raw) Then BuildBreakdown = CDbl(raw) Else BuildBreakdown = raw
+                If VarType(singleVal) <> vbString And Not IsEmpty(singleVal) Then
+                    BuildBreakdown = singleVal                 ' 数値・日付などはそのまま
+                ElseIf IsNumeric(raw) Then
+                    BuildBreakdown = CDbl(raw)
+                Else
+                    BuildBreakdown = raw
+                End If
                 Exit For
             End If
         Next i
@@ -639,15 +658,12 @@ Private Function BuildBreakdown(ByVal packed As String, ByVal singleVal As Varia
         Else
             parts = SplitItems(raw)
             For j = LBound(parts) To UBound(parts)
-                ParseAmount parts(j), label, amount, ok
+                ParseAmount parts(j), label, amount, ok, suffix
                 If ok Then
                     total = total + amount
                     hasAny = True
-                    If Len(label) > 0 Then
-                        result = result & label & "：" & Format(amount, BREAKDOWN_NUMFMT) & vbLf
-                    Else
-                        result = result & Format(amount, BREAKDOWN_NUMFMT) & vbLf
-                    End If
+                    result = result & IIf(Len(label) > 0, label & "：", "") & Format(amount, BREAKDOWN_NUMFMT) & _
+                             IIf(Len(suffix) > 0, " " & suffix, "") & vbLf
                 Else
                     result = result & Trim$(parts(j)) & vbLf      ' 金額として読めない文言はそのまま
                 End If
@@ -689,9 +705,10 @@ Private Function SplitItems(ByVal raw As String) As Variant
                     out = out & Chr(3)
                 End If
             Case "/"
-                ' 10/25 や 2026/10/25 のような日付の中のスラッシュは分割しない
-                ' （前後が 4 桁以下の数字だけで、桁区切りのカンマが付いていないとき）
+                ' 10/25 や 2026/10/25 のような日付、「10,000/月」のような単位の "/" は分割しない
                 If IsDateSlash(buf, i) Then
+                    out = out & ch
+                ElseIf i < Len(buf) And Not IsDigitChar(Mid$(buf, i + 1, 1)) And Mid$(buf, i + 1, 1) <> " " Then
                     out = out & ch
                 Else
                     out = out & Chr(3)
@@ -767,7 +784,7 @@ Private Function NarrowAscii(ByVal s As String) As String
 End Function
 
 ' 「基礎工事 800,000」「￥450,000」「外構：450000円」などから項目名と金額を取り出す
-Private Sub ParseAmount(ByVal item As String, ByRef label As String, ByRef amount As Double, ByRef ok As Boolean)
+Private Sub ParseAmount(ByVal item As String, ByRef label As String, ByRef amount As Double, ByRef ok As Boolean, Optional ByRef suffix As String = "")
     Dim s As String, i As Long, ch As String, numEnd As Long, numStart As Long, numText As String
     s = NarrowAscii(Trim$(item))                ' 全角の数字・記号を半角に（カナはそのまま）
     If Right$(s, 1) = "円" Then s = Left$(s, Len(s) - 1)     ' 末尾の「円」だけ除く（「円柱基礎」などの円は残す）
@@ -777,6 +794,7 @@ Private Sub ParseAmount(ByVal item As String, ByRef label As String, ByRef amoun
     s = Trim$(s)
     ok = False
     label = ""
+    suffix = ""
     ' 末尾側にある数字列（カンマ・小数点込み）を探す
     numEnd = 0
     For i = Len(s) To 1 Step -1
@@ -796,7 +814,11 @@ Private Sub ParseAmount(ByVal item As String, ByRef label As String, ByRef amoun
         End If
     Next i
     numText = Replace(Mid$(s, numStart, numEnd - numStart + 1), ",", "")
-    If Not IsNumeric(numText) Then Exit Sub
+    If Left$(numText, 1) = "." Then                       ' 「No.123」のような先頭のピリオドは数字の一部ではない
+        numStart = numStart + 1
+        numText = Mid$(numText, 2)
+    End If
+    If Len(numText) = 0 Or Not IsNumeric(numText) Then Exit Sub
     ' 「10/25」「2024-10-25」「3月」「50%」「2回目」のような数字は金額ではないので除外
     If numStart > 1 Then
         If Mid$(s, numStart - 1, 1) = "/" Then Exit Sub
@@ -816,20 +838,24 @@ Private Sub ParseAmount(ByVal item As String, ByRef label As String, ByRef amoun
             End If
         End If
     End If
+    label = Trim$(Left$(s, numStart - 1))
+    ' 「見積No.123」「#12」「No123」のような番号は金額ではない
+    Dim lbl As String
+    lbl = UCase$(Replace(Replace(label, " ", ""), "　", ""))
+    If Right$(lbl, 3) = "NO." Or Right$(lbl, 2) = "NO" Or Right$(lbl, 1) = "#" Or Right$(lbl, 1) = "№" Then Exit Sub
     amount = CDbl(numText)
     ok = True
-    label = Trim$(Left$(s, numStart - 1))
     ' 「：」「:」「=」などの末尾記号を落とす
     Do While Len(label) > 0 And InStr("：:=＝ 　-・", Right$(label, 1)) > 0
         label = Left$(label, Len(label) - 1)
     Loop
-    ' 数字の後ろに残った文言（例「(税抜)」）はラベルに付ける
+    ' 数字の後ろに残った文言（例「(税抜)」）は接尾語として金額の後ろに表示する
     If numEnd < Len(s) Then
         Dim tail As String
         tail = Trim$(Mid$(s, numEnd + 1))
         If Left$(tail, 1) = "円" Then tail = Trim$(Mid$(tail, 2))     ' 「50,000円 税込」の円
         If tail = "-" Or tail = "ー" Then tail = ""                   ' 「50,000-」の末尾記号
-        If Len(tail) > 0 Then label = Trim$(label & " " & tail)
+        suffix = tail
     End If
 End Sub
 
@@ -925,7 +951,7 @@ End Function
 Private Function HeaderText(ByVal v As Variant) As String
     Dim t As String
     If IsError(v) Then Exit Function
-    t = CStr(v)
+    t = NarrowAscii(CStr(v))
     t = Replace(t, vbLf, ""): t = Replace(t, vbCr, "")
     t = Replace(t, " ", ""): t = Replace(t, "　", ""): t = Replace(t, vbTab, "")
     HeaderText = t

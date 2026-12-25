@@ -11,8 +11,9 @@ Option Explicit
 '   セルにパスを直接貼り付けても構いません（空欄なら添付しません）。
 '==============================================================================
 
-Public Const ATTACH1_CELL As String = "B36"
-Public Const ATTACH2_CELL As String = "B38"
+' MailDraftCreator の ATTACH_CELL_1 / ATTACH_CELL_2 と同じ値にしておくこと
+Private Const ATTACH1_CELL As String = "B36"
+Private Const ATTACH2_CELL As String = "B38"
 
 Public Sub 添付PDF1を選ぶ()
     PickPdfInto ATTACH1_CELL, "添付する PDF（1 つ目）を選んでください"
