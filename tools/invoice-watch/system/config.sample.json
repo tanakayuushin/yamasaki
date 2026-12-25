@@ -198,6 +198,7 @@
     "IgnoreCategories": ["確認済"],
     "CheckStorage": true,
     "AppWindow": true,
+    "AutoLinkSetup": true,
     "LinkFolderName": "リンクの請求書",
     "CheckFolderName": "要確認"
   },

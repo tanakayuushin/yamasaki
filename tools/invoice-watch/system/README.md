@@ -57,8 +57,10 @@ Windows の文字認識は、文字ごとの位置と大きさ（`BoundingRect`�
 ## 一覧からメールを開く（番号とリンク）
 `Write-Report` は、メールの行（`EntryID` がある行）に上から順に番号を付け、一覧と同じ名前の `.ids` ファイル（番号・EntryID・StoreID のタブ区切り）を `結果` フォルダに書く。一覧の「番号」と「件名」は `seikyumail:<EntryID>.<StoreID>` のリンクにする（どちらも 16 進の文字だけ）。
 
-- `メールを開く.bat`／`-Open`：いちばん新しい `.ids` を読み、入力された番号のメールを `GetItemFromID(...).Display()` で開く。登録はいらない。
-- `リンクを使えるようにする.bat`／`-LinkSetup`：`system\Open-Mail.ps1` を `%LOCALAPPDATA%\SeikyuMailLink` にコピーし、`HKCU\Software\Classes\seikyumail`（URL Protocol）に `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<コピー先>\Open-Mail.ps1" "%1"` を登録する。yes で登録、remove で取り消し（キーとコピーを消す）。Outlook には接続しない。
+- `-Open`：いちばん新しい `.ids` を読み、入力された番号のメールを `GetItemFromID(...).Display()` で開く（版 18 から bat は付けていない。機能は残してある）。
+- リンクの登録（`Get-MailLinkPaths`／`Test-MailLink`／`Register-MailLink`）：`system\Open-Mail.ps1` を `%LOCALAPPDATA%\SeikyuMailLink` にコピーし、`HKCU\Software\Classes\seikyumail`（URL Protocol）に `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<コピー先>\Open-Mail.ps1" "%1"` を登録する。
+  - 未処理チェック（`-Watch`）のたびに `Test-MailLink` で調べ、登録がない・命令が違う・置いたプログラムがこの版と違う ときだけ `Register-MailLink` で登録する（同じなら何も書かない）。失敗しても、未処理チェックは続ける。止めるときは `Watch.AutoLinkSetup` を false。
+  - 手動：`system\リンクの登録.bat`／`-LinkSetup`。yes で登録、remove で取り消し（キーとコピーを消す）。Outlook には接続しない。
 - `Open-Mail.ps1` は、受け取った文字が `seikyumail:` ＋ 16 進（＋「.」＋ 16 進）の形のときだけ動き、そのメールを開くだけ。`-File` で呼ぶので、リンクの文字がコマンドとして解釈されることはない。失敗したときはメッセージを出す。
 - ツールのフォルダを作り直しても、登録はそのまま使える（コピー先を呼ぶため）。`Open-Mail.ps1` を直したときは、もう一度 yes で登録し直す。
 
@@ -285,4 +287,7 @@ CSV は、一覧（HTML）の列に加えて、先頭に「番号」（`.ids` �
   - コピー先のデータファイルが、Outlook データファイル（`Store.ExchangeStoreType` が 3 で、`Store.FilePath` が .pst）で、ふだん使うメールボックス（既定の場所）ではないときだけ動く。確かめられないときは止まる。
   - コピー先が「削除済みアイテム」の中にあるとき、名前に当てはまるデータファイルが 2 つ以上あるとき、フォルダやメールの場所を読み取れないときは、止まる。
   - 月のフォルダの形は、半角の数字だけに当てはめる。件数が 0 のフォルダは、一覧に出さない。どのデータファイルの「削除済みアイテム」かを、黒い画面に出す。
+- 版 2026-12-25-18：「Outlook でメールを開く」ボタンの登録を、未処理チェックのときに自動でするようにした（上の「リンクの登録」）。
+  - `メールを開く.bat` と `リンクを使えるようにする.bat` をなくした（手動の登録・取り消しは `system\リンクの登録.bat`）。
+  - 画面・一覧表・使い方の案内から、2 つの bat の話をなくした。
 

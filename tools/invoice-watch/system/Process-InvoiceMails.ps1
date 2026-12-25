@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-17'
+$ToolVersion = '2026-12-25-18'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -1854,7 +1854,7 @@ function Set-DistinctNames {
 function ConvertTo-HtmlText { param($s) return [System.Net.WebUtility]::HtmlEncode([string]$s) }
 
 # 一覧を HTML と CSV に書き出す
-# 一覧からメールを開くためのリンク（「リンクを使えるようにする.bat」で登録した seikyumail: の形。中身は Outlook でのメールの場所を表す英数字だけ）
+# 一覧からメールを開くためのリンク（未処理チェックのときに自動で登録する seikyumail: の形。中身は Outlook でのメールの場所を表す英数字だけ）
 function Get-MailHref {
     param($Row)
     $eid = [string]$Row.EntryID
@@ -2229,7 +2229,7 @@ function ConvertTo-JsObject {
     return '{' + ($jp -join ',') + '}'
 }
 # 未処理チェックの画面：左に分類、まん中にメールの一覧、右に内容（メールを 1 通ずつ確かめるための画面）
-#   番号は、Write-Report と同じ付け方（メールの行に、上から順）。「メールを開く.bat」の番号と同じになる
+#   番号は、Write-Report と同じ付け方（メールの行に、上から順）。CSV の「番号」と同じになる
 function Write-WatchApp {
     param($Rows, [string]$HtmlPath, [string]$TableName = '', [string]$CsvName = '', [string]$Sub = '', [string]$Lead = '', [string]$CopyNote = '', [string[]]$Notes = @(), [string]$Fatal = '', [bool]$TagMode = $false, [string]$Version = '', [string[]]$CopyLines = @(), [string]$CopyPlace = '')
     $copyGap = '保存先に PDF はありますが、担当者の控えフォルダにこのメールのコピーが見当たりません。控えへのコピー漏れがないかご確認ください。'
@@ -2830,7 +2830,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     var ol = el('ol');
     ['ホームの「開始」を押すと、その分類の未確認メールが順に表示されます。「要対応」から順に対応してください。',
       'メールを選択すると、右側に対応内容と判定理由が表示されます。',
-      '「Outlook でメールを開く」で、該当メールが開きます（初回のみ「リンクを使えるようにする.bat」の実行が必要です）。',
+      '「Outlook でメールを開く」で、該当メールが開きます（ブラウザーに「開きますか」と表示された場合は「開く」を押してください）。',
       '対応が完了したら「確認済みにして次へ」を押します。次の未確認メールに進み、分類内がすべて完了するとホームに戻ります。',
       '分類内のメールをまとめて確認済みにする場合は、その分類を開き、一覧上部の「一括で確認済みにする」を押します（表示中のメールが対象です。直後であれば「元に戻す」で取り消せます）。',
       '確認済みのメールは、次回以降も一覧では非表示になります。一覧上部の「表示」で、いつでも再表示できます。',
@@ -2908,7 +2908,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     var cb = el('button', 'btn' + (on ? ' okon' : ' ok'), on ? '✔ 確認済み（クリックで解除）' : '確認済みにして次へ'); cb.type = 'button'; cb.onclick = function () { doneAndNext(r); };
     acts.appendChild(cb);
     d.appendChild(acts);
-    if (r.no) { d.appendChild(el('p', 'tip', 'メールが開かない場合は、「メールを開く.bat」を実行し、番号 ' + r.no + ' を入力してください。')); }
+    d.appendChild(el('p', 'tip', 'メールが開かない場合は、Outlook が起動しているかをご確認ください。改善しない場合は、「未処理チェック.bat」を再度実行してください（ボタンの登録を自動でやり直します）。'));
     var fs = el('div', 'fields');
     field(fs, '判定理由', r.why, true);
     field(fs, '添付ファイル', r.att, true);
@@ -3039,7 +3039,7 @@ function Write-Report {
         $idLines.Add(([string]$no + "`t" + $eid + "`t" + [string]$r.StoreID))
     }
     $hasNo = ($noMap.Count -gt 0)
-    # CSV：一覧の列に加えて、「番号」（メールを開く.bat で使う）と、「リンクURL」（メールの中の、請求書を受け取るリンク）を載せる
+    # CSV：一覧の列に加えて、「番号」（画面・一覧表の番号と同じ）と、「リンクURL」（メールの中の、請求書を受け取るリンク）を載せる
     $csvCols = @()
     if ($hasNo) { $csvCols += @{ Name = '番号'; Expression = { $ce = [string]$_.EntryID; if ($ce -and $noMap.ContainsKey($ce)) { $noMap[$ce] } else { '' } } } }
     $csvCols += $cols
@@ -3244,7 +3244,7 @@ tr.k-done td a,tr.k-out td a,tr.k-skip td a{color:#5677b8}
     [void]$sb.Append('<li>長い文は 3 行までで省略しています。行を押すと、全文を表示します。</li>')
     [void]$sb.Append('<li>「詳細列を表示」を押すと、分類項目・フラグ・請求日などの列も表示します。</li>')
     if ($hasNo) {
-        [void]$sb.Append('<li>番号または件名を押すと、該当メールが Outlook で開きます（初回のみ「リンクを使えるようにする.bat」の実行が必要です）。開かない場合は、「メールを開く.bat」で番号を入力してください。</li>')
+        [void]$sb.Append('<li>番号または件名を押すと、該当メールが Outlook で開きます（ブラウザーに「開きますか」と表示された場合は「開く」を押してください）。開かない場合は、Outlook が起動しているかをご確認のうえ、「未処理チェック.bat」を再度実行してください。</li>')
         [void]$sb.Append('<li>メール内の、請求書を取得するリンクの URL は、同名の CSV の「リンクURL」列に記載しています。</li>')
     }
     [void]$sb.Append('</ul></details>')
@@ -4512,17 +4512,56 @@ function Resolve-ResentMails {
 }
 
 # ---------------------------------------------------------------------------
-# リンクを使えるようにする（-LinkSetup）：一覧の番号・件名をクリックして、メールを Outlook で開けるようにする登録
+# メールを開くリンク（seikyumail:）の登録：結果画面の「Outlook でメールを開く」ボタンで、メールを Outlook で開けるようにする
 #   このパソコンの、今のユーザーだけの登録（HKEY_CURRENT_USER）。管理者の権限はいらない。取り消しもできる
+#   ・未処理チェック（-Watch）のたびに、登録がなければ（または、この版のものと違っていれば）自動で登録する
+#     （止めるときは、config.json の "Watch" に "AutoLinkSetup": false）
+#   ・手動（-LinkSetup、system\リンクの登録.bat）：登録・取り消しを、聞いてから行う
 # ---------------------------------------------------------------------------
+$LinkReg = 'HKCU:\Software\Classes\seikyumail'
+function Get-MailLinkPaths {
+    $dir = Join-Path $env:LOCALAPPDATA 'SeikyuMailLink'
+    $handler = Join-Path $dir 'Open-Mail.ps1'
+    return [pscustomobject]@{
+        Dir = $dir; Handler = $handler; Source = (Join-Path $ScriptDir 'Open-Mail.ps1')
+        Command = ('powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $handler + '" "%1"')
+    }
+}
+# 今の登録が、この版のものと同じなら $true（同じなら、何も書きかえない）
+function Test-MailLink {
+    $lp = Get-MailLinkPaths
+    $cmdKey = $LinkReg + '\shell\open\command'
+    if (-not (Test-Path -LiteralPath $cmdKey)) { return $false }
+    if (-not (Test-Path -LiteralPath $lp.Handler -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $lp.Source -PathType Leaf)) { return $false }
+    $cmd = ''
+    try { $cmd = [string](Get-ItemProperty -LiteralPath $cmdKey).'(default)' } catch { $cmd = '' }
+    if ($cmd -ne [string]$lp.Command) { return $false }
+    $proto = $null
+    try { $proto = (Get-ItemProperty -LiteralPath $LinkReg).'URL Protocol' } catch { $proto = $null }
+    if ($null -eq $proto) { return $false }
+    if ((Get-FileSha256 $lp.Handler) -ne (Get-FileSha256 $lp.Source)) { return $false }
+    return $true
+}
+function Register-MailLink {
+    $lp = Get-MailLinkPaths
+    if (-not (Test-Path -LiteralPath $lp.Source -PathType Leaf)) { throw "system フォルダに Open-Mail.ps1 が見つかりません: $($lp.Source)" }
+    if (-not (Test-Path -LiteralPath $lp.Dir)) { New-Item -ItemType Directory -Path $lp.Dir -Force | Out-Null }
+    Copy-Item -LiteralPath $lp.Source -Destination $lp.Handler -Force
+    New-Item -Path ($LinkReg + '\shell\open\command') -Force | Out-Null
+    Set-Item -LiteralPath $LinkReg -Value 'URL:Open invoice mail in Outlook'
+    New-ItemProperty -LiteralPath $LinkReg -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
+    Set-Item -LiteralPath ($LinkReg + '\shell\open\command') -Value ([string]$lp.Command)
+}
 if ($LinkSetup) {
-    $linkReg = 'HKCU:\Software\Classes\seikyumail'
-    $linkDir = Join-Path $env:LOCALAPPDATA 'SeikyuMailLink'
-    $linkHandler = Join-Path $linkDir 'Open-Mail.ps1'
-    $linkSource = Join-Path $ScriptDir 'Open-Mail.ps1'
+    $linkReg = $LinkReg
+    $linkPaths = Get-MailLinkPaths
+    $linkDir = [string]$linkPaths.Dir
+    $linkHandler = [string]$linkPaths.Handler
     Write-Host "請求メール 未処理チェック版 版: $ToolVersion"
     Write-Host ''
-    Write-Host '一覧（ブラウザで開く表）の番号・件名をクリックして、そのメールを Outlook で開けるようにします。'
+    Write-Host '結果画面の「Outlook でメールを開く」ボタン（一覧表では番号・件名）で、そのメールを Outlook で開けるようにします。'
+    Write-Host '（この登録は、「未処理チェック.bat」を実行したときに自動で行われます。ここでは、手動での登録と、取り消しができます）'
     Write-Host '行うことは、次の2つだけです（このパソコンの、あなたのユーザーだけ。管理者の権限はいりません）。'
     Write-Host ('  1. メールを開くための小さなプログラムを置く : ' + $linkHandler)
     Write-Host '  2. 「seikyumail:」で始まるリンクを、そのプログラムで開くように登録する'
@@ -4532,22 +4571,16 @@ if ($LinkSetup) {
     if (Test-Path -LiteralPath $linkReg) { Write-Host '今の状態 : 登録済み' } else { Write-Host '今の状態 : まだ登録していません' }
     $linkAns = Read-Host '登録するときは yes、登録を取り消すときは remove と入力して Enter（それ以外は何もせず終了）'
     if ($linkAns -eq 'yes') {
-        if (-not (Test-Path -LiteralPath $linkSource)) { throw "system フォルダに Open-Mail.ps1 が見つかりません: $linkSource" }
-        if (-not (Test-Path -LiteralPath $linkDir)) { New-Item -ItemType Directory -Path $linkDir -Force | Out-Null }
-        Copy-Item -LiteralPath $linkSource -Destination $linkHandler -Force
-        $linkCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $linkHandler + '" "%1"'
-        New-Item -Path ($linkReg + '\shell\open\command') -Force | Out-Null
-        Set-Item -LiteralPath $linkReg -Value 'URL:Open invoice mail in Outlook'
-        New-ItemProperty -LiteralPath $linkReg -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
-        Set-Item -LiteralPath ($linkReg + '\shell\open\command') -Value $linkCmd
+        Register-MailLink
         Write-Host '登録しました。' -ForegroundColor Green
-        Write-Host '一覧の番号か件名をクリックすると、ブラウザが「開きますか」と聞いてくるので、「開く」を押してください。'
+        Write-Host 'ボタン（または番号・件名）を押すと、ブラウザーが「開きますか」と聞いてくることがあります。そのときは「開く」を押してください。'
         Write-Host '（Outlook は開いたままにしておいてください）'
     }
     elseif ($linkAns -eq 'remove') {
         if (Test-Path -LiteralPath $linkReg) { Remove-Item -LiteralPath $linkReg -Recurse -Force }
         if (Test-Path -LiteralPath $linkDir) { Remove-Item -LiteralPath $linkDir -Recurse -Force }
         Write-Host '登録を取り消しました。' -ForegroundColor Green
+        Write-Host '（「未処理チェック.bat」を実行すると、また自動で登録されます。登録したくないときは、system\config.json の "Watch" に "AutoLinkSetup": false を書いてください）'
     }
     else { Write-Host '何も変更せずに終了しました。' }
     exit 0
@@ -4566,6 +4599,21 @@ if (-not (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue)) {
 Write-Host "請求メール 未処理チェック版 版: $ToolVersion"
 Write-Host "文字認識キャッシュの保存先: $CacheDir"
 if ($script:CacheMoved -gt 0) { Write-Host "  （前の置き場所 system\ocr_cache にあった記録 $($script:CacheMoved) 件を、ここへ写しました）" }
+# 未処理チェック：結果画面の「Outlook でメールを開く」ボタンを使えるように、登録がなければ自動で登録する（メールやファイルにはさわらない）
+if ($Watch) {
+    $wAutoLink = $true
+    try { if ($Config.Watch -and ($Config.Watch.PSObject.Properties.Name -contains 'AutoLinkSetup')) { $wAutoLink = [bool]$Config.Watch.AutoLinkSetup } } catch { }
+    if ($wAutoLink) {
+        try {
+            if (-not (Test-MailLink)) {
+                Register-MailLink
+                Write-Host '結果画面の「Outlook でメールを開く」ボタンを使えるように、このパソコンに登録しました（初回と更新時のみ。メールやファイルは変更しません）。' -ForegroundColor Green
+            }
+        } catch {
+            Write-Host ('※ 「Outlook でメールを開く」ボタンの登録ができませんでした（未処理チェックは続行します）: ' + $_.Exception.Message) -ForegroundColor Yellow
+        }
+    }
+}
 Write-Host 'Outlook に接続しています...（処理が完了するまで Outlook を終了しないでください）'
 $outlook = New-Object -ComObject Outlook.Application
 $ns      = $outlook.GetNamespace('MAPI')
