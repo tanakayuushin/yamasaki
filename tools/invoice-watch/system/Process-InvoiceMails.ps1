@@ -18,7 +18,7 @@
   Windows PowerShell 5.1 と、デスクトップ版（従来の）Outlook が必要。
 #>
 [CmdletBinding()]
-param([string]$ConfigPath = '', [switch]$Check, [switch]$Compare, [switch]$Unmark, [switch]$Reset, [switch]$Open, [switch]$LinkSetup, [switch]$StoreCheck, [switch]$Watch)
+param([string]$ConfigPath = '', [switch]$Check, [switch]$Compare, [switch]$Unmark, [switch]$Reset, [switch]$Open, [switch]$LinkSetup, [switch]$StoreCheck, [switch]$Watch, [switch]$WatchReset)
 # 未処理チェック（-Watch）は、照合と同じ調べ方をしてから、人がまだ処理していない請求書のメールをコピーし、人の確認が必要なメールを一覧にする（PDF は保存しない）
 if ($Watch) { $Compare = [switch]$true }
 # 保存もれの確認（-StoreCheck）は、照合と同じ調べ方をしてから、保存先のフォルダと突き合わせる
@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-14'
+$ToolVersion = '2026-12-25-16'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -2548,30 +2548,36 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     r.i = i;
     if (!stBy[r.st]) { var ns = { name: r.st, label: r.st || '（未分類）', group: 'maybe', kind: 'gray', todo: '', i: states.length }; states.push(ns); stBy[r.st] = ns; }
     r.s = stBy[r.st];
-    r.key = r.key || ('n' + r.no);
+    r.key = r.key || ('x|' + r.dt + '|' + r.from + '|' + r.subj);   // 識別番号のないメールは、日時・差出人・件名で見分ける
     r.text = norm([r.from, r.subj, r.att, r.why, r.sf, r.cp, r.fo, r.cat, r.st, r.s.label, r.mt].join('\n'));
   });
 
   // ---- 「確認した」の印（この画面だけのメモ。ブラウザーに覚えさせる）
-  var LS = 'seikyuWatchDone.v1', done = {}, lsOk = true;
+  var LS = 'seikyuWatchDone.v1', done = Object.create(null), lsOk = true;
+  // 保存してある印を読む（「constructor」のような名前の識別番号でも困らない入れ物にする）
+  function readDone() {
+    var m = Object.create(null), o = JSON.parse(window.localStorage.getItem(LS) || '{}');
+    if (o && typeof o === 'object' && !Array.isArray(o)) { Object.keys(o).forEach(function (k) { if (typeof o[k] === 'number') { m[k] = o[k]; } }); }
+    return m;
+  }
   try {
-    done = JSON.parse(window.localStorage.getItem(LS) || '{}') || {};
+    done = readDone();
     var limit = Date.now() - 200 * 86400000, changed = false;
     Object.keys(done).forEach(function (k) { if (!(done[k] > limit)) { delete done[k]; changed = true; } });
     if (changed) { window.localStorage.setItem(LS, JSON.stringify(done)); }
-  } catch (e) { done = {}; lsOk = false; }
+  } catch (e) { done = Object.create(null); lsOk = false; }
   function isDone(r) { return !!done[r.key]; }
-  function saveDone() { try { window.localStorage.setItem(LS, JSON.stringify(done)); } catch (e) { lsOk = false; } }
-  function setDone(r, on) {
-    if (on) { done[r.key] = Date.now(); } else { delete done[r.key]; }
-    saveDone();
+  // 付ける・外す。ほかの窓（前の日の画面など）が付けた印を消さないように、
+  // 保存してある内容を読み直してから、今回変えた分だけを書く
+  function applyDone(list, on) {
+    var now = Date.now(), m = done;
+    if (lsOk) { try { m = readDone(); } catch (e) { m = done; } }   // 保存できないときは、この画面の中の印をそのまま使う
+    list.forEach(function (r) { if (on) { m[r.key] = now; } else { delete m[r.key]; } });
+    done = m;
+    try { window.localStorage.setItem(LS, JSON.stringify(done)); } catch (e2) { lsOk = false; }
   }
-  // まとめて付ける・外す（保存は 1 回だけ）
-  function setDoneMany(list, on) {
-    var now = Date.now();
-    list.forEach(function (r) { if (on) { done[r.key] = now; } else { delete done[r.key]; } });
-    saveDone();
-  }
+  function setDone(r, on) { applyDone([r], on); }
+  function setDoneMany(list, on) { applyDone(list, on); }
 
   // ---- 画面の設定（パネルを出す・かくす、確認したメールをかくす）。ブラウザーに覚えさせる
   var UI = 'seikyuWatchUi.v1', ui = {};
@@ -2686,7 +2692,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     if (n > 0) {
       var b = el('button', null, on ? '一括で確認済みにする（' + n + ' 件）' : '確認済みを一括解除（' + n + ' 件）'); b.type = 'button'; b.id = 'bulkBtn';
       b.title = on ? 'この一覧に表示中の未確認メールを、まとめて確認済みにします（実行前に確認があります）' : 'この一覧に表示中の確認済みメールを、まとめて未確認に戻します（実行前に確認があります）';
-      b.onclick = function () { bulkLast = null; bulkAsk = bulkKey(on, q, n); renderList(); };
+      b.onclick = function () { bulkAsk = bulkKey(on, q, n); renderList(); var nb = $('bulkNo'); if (nb) { nb.focus(); } };
       box.appendChild(b); box.hidden = false;
     }
     if (bulkLast && bulkLast.view === view) {
@@ -2956,14 +2962,29 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   $('qx').onclick = function () { $('q').value = ''; query = ''; $('sbox').className = 'search'; renderList(); if (sel >= 0) { renderDetail(); } $('q').focus(); };
   $('sort').onchange = function () { sortBy = this.value; renderList(); if (sel >= 0) { renderDetail(); } };
   $('hide').onchange = function () { hideDone = this.checked; prefHide = hideDone; ui.hide = hideDone; saveUi(); renderList(); if (sel >= 0) { renderDetail(); } };
+  function syncDone() {
+    var m;
+    if (!lsOk) { return; }   // 保存できないときは、この画面の中の印を守る
+    try { m = readDone(); } catch (e) { return; }
+    if (JSON.stringify(m) === JSON.stringify(done)) { return; }
+    done = m; bulkAsk = null; bulkLast = null;
+    var top = $('items').scrollTop;
+    refresh();
+    $('items').scrollTop = top;
+  }
+  window.addEventListener('storage', function (ev) { if (!ev.key || ev.key === LS) { syncDone(); } });
+  window.addEventListener('focus', syncDone);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { syncDone(); } });
   $('sideOpen').onclick = function () { setPanel('noside', false); };
   $('listOpen').onclick = function () { setPanel('nolist', false); };
   $('listHide').onclick = function () { setPanel('nolist', true); };
   document.addEventListener('keydown', function (ev) {
     var t = ev.target, tag = t && t.tagName ? t.tagName.toLowerCase() : '';
-    if (ev.key === 'Escape') { if (tag === 'input' && query) { $('qx').onclick(); } else if (document.body.classList.contains('showd')) { document.body.classList.remove('showd'); } return; }
+    var asking = !!$('bulkGo');
+    if (ev.key === 'Escape') { if (asking) { bulkAsk = null; renderList(); } else if (tag === 'input' && query) { $('qx').onclick(); } else if (document.body.classList.contains('showd')) { document.body.classList.remove('showd'); } return; }
     if (tag === 'input' || tag === 'select' || tag === 'textarea') { return; }
     if (ev.ctrlKey || ev.altKey || ev.metaKey) { return; }
+    if (asking && (ev.key === ' ' || ev.key === 'Spacebar' || ev.key === 'Enter')) { if (tag !== 'button' && tag !== 'a') { ev.preventDefault(); } return; }
     if (ev.key === 'ArrowDown' || ev.key === 'j') { ev.preventDefault(); move(1); }
     else if (ev.key === 'ArrowUp' || ev.key === 'k') { ev.preventDefault(); move(-1); }
     else if (ev.key === ' ' || ev.key === 'Spacebar') { if (sel >= 0 && tag !== 'button' && tag !== 'a') { ev.preventDefault(); doneAndNext(rows[sel]); } }
@@ -4604,6 +4625,181 @@ if ($Open) {
     exit 0
 }
 
+if ($WatchReset) {
+    # =======================================================================
+    # コピーのリセット（未処理チェック版）：このツールがコピーしたメールを片付けて、最初からやり直せるようにする
+    #   ・さわるのは、コピー先（CopyMailbox\CopyRoot）のすぐ下の「○月分」「リンクの請求書」「要確認」フォルダの中のメールだけ
+    #   ・元のメール（受信トレイ側）、担当者の控え（Check.Folder）、ほかのフォルダ、保存先のファイルには、一切さわらない
+    #   ・メールは消さずに、その場所の「削除済みアイテム」へ移す（元に戻せる）。フォルダは消さない
+    #   ・使えるのは、コピー先が、テスト用のデータファイル（調べるメールボックスとは別の場所）のときだけ
+    #     （コピー先がふだんのメールボックスの中にあるとき、担当者の控えと重なるときは、何もせずに終わる）
+    #   ・実行の前に、場所と件数を見せて、yes と入力されたときだけ実行する
+    # =======================================================================
+    function Stop-WatchReset {
+        param([string]$Text)
+        Write-Host ''
+        Write-Host $Text -ForegroundColor Red
+        Write-Host '何も変更せずに終了します。' -ForegroundColor Red
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+        exit 1
+    }
+    # フォルダの場所が、同じか、どちらかがもう一方の中にあるか
+    function Test-FolderOverlap {
+        param([string]$A, [string]$B)
+        $x = $A.TrimEnd([char]92); $y = $B.TrimEnd([char]92)
+        if (-not $x -or -not $y) { return $true }
+        if ($x -eq $y) { return $true }
+        if ($x.StartsWith($y + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ($y.StartsWith($x + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        return $false
+    }
+    Write-Host ''
+    Write-Host '================ コピーのリセット ================'
+    if (-not ([string]$Olk.CopyRoot).Trim()) { Stop-WatchReset 'config.json の Outlook.CopyRoot（コピー先）が未設定のため、リセットできません。' }
+    if (-not ([string]$Olk.CopyMailbox).Trim()) { Stop-WatchReset 'コピー先が通常のメールボックス内にあるため（config.json の Outlook.CopyMailbox が未設定）、リセットできません。リセットは、コピー先がテスト用のデータファイルのときだけ使えます。' }
+    $rsFatal = ''; $rsStop = ''; $rsNone = ''
+    $rsTargets = New-Object System.Collections.Generic.List[object]
+    $rsFolders = @()
+    $rsPlace = ''
+    try {
+        # コピー先のデータファイル（名前の空白の全角・半角の違いは気にしない）
+        $copyMailbox = [string]$Olk.CopyMailbox
+        $rsStoreOk = $false
+        $rsWant = ConvertTo-MatchText $copyMailbox
+        foreach ($top in $ns.Folders) {
+            if ((ConvertTo-MatchText ([string]$top.Name)) -eq $rsWant) { $copyMailbox = [string]$top.Name; $rsStoreOk = $true; break }
+        }
+        if (-not $rsStoreOk) { $rsStop = "コピー先の「$copyMailbox」が Outlook に見つかりません。Outlook の左側に、その名前のデータファイルが表示されているかご確認ください。" }
+        $rsRoot = $null
+        if (-not $rsStop) {
+            try { $rsRoot = Get-OutlookFolderByPath $ns $copyMailbox ([string]$Olk.CopyRoot) $false } catch { $rsRoot = $null }
+            if (-not $rsRoot) { $rsNone = "コピー先フォルダ（$copyMailbox\$([string]$Olk.CopyRoot)）は、まだありません。リセット対象のメールはありません。" }
+        }
+        if ($rsRoot) {
+            $rsRootPath = [string]$rsRoot.FolderPath
+            $rsPlace = $rsRootPath.TrimStart([char]92)
+            # 念のため 1：設定のコピー先（CopyMailbox）の中にあること
+            if (-not $rsPlace.StartsWith(($copyMailbox + '\'), [StringComparison]::OrdinalIgnoreCase)) { $rsStop = "コピー先が設定の場所（$copyMailbox）と異なるため、リセットできません（$rsPlace）。" }
+            # 念のため 2：調べるメールボックス（元のメールがある場所）とは、別のデータファイルであること
+            if (-not $rsStop) {
+                $rsMain = $null
+                try { if ([string]::IsNullOrWhiteSpace($mailbox)) { $rsMain = $ns.GetDefaultFolder(6).Parent } else { $rsMain = $ns.Folders.Item($mailbox) } } catch { $rsMain = $null }
+                if (-not $rsMain) { $rsStop = '調べるメールボックスの場所を確認できないため、リセットできません。' }
+                elseif (([string]$rsMain.StoreID -eq [string]$rsRoot.StoreID) -or (Test-FolderOverlap ([string]$rsMain.FolderPath) $rsRootPath)) {
+                    $rsStop = "コピー先（$rsPlace）が、調べるメールボックスと同じ場所にあるため、リセットできません。リセットは、コピー先がテスト用のデータファイルのときだけ使えます。"
+                }
+            }
+            # 念のため 3：担当者の控え（Check.Folder）と重ならないこと
+            if (-not $rsStop) {
+                $rsHumanPath = ''
+                try { $rsHumanPath = [string]$Config.Check.Folder } catch { $rsHumanPath = '' }
+                if ($rsHumanPath) {
+                    $rsHuman = $null
+                    try { $rsHuman = Get-OutlookFolderByPath $ns $mailbox $rsHumanPath $false } catch { $rsHuman = $null }
+                    if ($rsHuman -and (Test-FolderOverlap ([string]$rsHuman.FolderPath) $rsRootPath)) { $rsStop = "コピー先（$rsPlace）が、担当者の控えフォルダと同じ場所（または重なる場所）にあるため、リセットできません。" }
+                }
+            }
+        }
+        if ($rsRoot -and -not $rsStop) {
+            # 対象のフォルダ：コピー先のすぐ下の「○月分」（CopyFolderName の形）と、「リンクの請求書」「要確認」
+            $rsPat = '^' + ([regex]::Escape(([string]$Olk.CopyFolderName).Trim())).Replace('\{yyyy}', '\d{4}').Replace('\{MM}', '\d{2}').Replace('\{M}', '\d{1,2}') + '$'
+            $rsNames = @(@($WatchLinkFolder, $WatchCheckFolder) | Where-Object { $_ })
+            foreach ($sub in $rsRoot.Folders) {
+                $rsSubName = [string]$sub.Name
+                if ((([string]$Olk.CopyFolderName).Trim() -and ($rsSubName -match $rsPat)) -or ($rsNames -contains $rsSubName)) { $rsFolders += $sub }
+            }
+            foreach ($folder in $rsFolders) {
+                $rsFolderPath = [string]$folder.FolderPath
+                $rsFolderStore = [string]$folder.StoreID
+                Write-Host ('コピー先を確認しています: ' + $rsFolderPath.TrimStart([char]92))
+                foreach ($ci in $folder.Items) {
+                    try {
+                        if ($ci.Class -ne 43) { continue }
+                        $rsWhen = ''
+                        try { $rsWhen = ([datetime]$ci.ReceivedTime).ToString('yyyy/MM/dd HH:mm') } catch { $rsWhen = '' }
+                        $rsTargets.Add([pscustomobject]@{ フォルダ = [string]$folder.Name; 受信日時 = $rsWhen; 差出人 = [string]$ci.SenderName; 件名 = [string]$ci.Subject; 結果 = ''; EntryID = [string]$ci.EntryID; StoreID = $rsFolderStore; FolderPath = $rsFolderPath })
+                    }
+                    finally { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ci) } catch { } }
+                }
+            }
+        }
+    } catch {
+        if (Test-OutlookDisconnected $_) { $rsFatal = 'Outlook との接続が切断されました（Outlook が終了した可能性があります）。' }
+        else { $rsFatal = "処理が途中で停止しました: $($_.Exception.Message)" }
+    }
+    if ($rsFatal) { Stop-WatchReset ('※ ' + $rsFatal + ' Outlook を開いたまま、再度実行してください。') }
+    if ($rsStop) { Stop-WatchReset $rsStop }
+    if ($rsNone) {
+        Write-Host $rsNone
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+        exit 0
+    }
+    Write-Host ''
+    Write-Host "コピー先 : $rsPlace" -ForegroundColor Cyan
+    if ($rsTargets.Count -eq 0) {
+        Write-Host 'リセット対象のメールはありません（「○月分」「リンクの請求書」「要確認」フォルダに、メールがありません）。何も変更していません。'
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+        exit 0
+    }
+    foreach ($folder in $rsFolders) {
+        $rsFp = [string]$folder.FolderPath
+        $rsN = @($rsTargets | Where-Object { [string]$_.FolderPath -eq $rsFp }).Count
+        Write-Host ("  {0} : {1} 件" -f [string]$folder.Name, $rsN) -ForegroundColor Cyan
+    }
+    Write-Host "上記フォルダ内のメール 合計 $($rsTargets.Count) 件を、「削除済みアイテム」へ移動します（削除済みアイテムから元に戻せます）。" -ForegroundColor Cyan
+    Write-Host '（元のメール、担当者の控え、保存先のファイル、フォルダ自体は変更しません）'
+    $rsShown = 0
+    foreach ($t in $rsTargets) {
+        if ($rsShown -ge 30) { Write-Host "    …（残り $($rsTargets.Count - 30) 件）"; break }
+        $rsSubj = [string]$t.件名
+        if ($rsSubj.Length -gt 36) { $rsSubj = $rsSubj.Substring(0, 36) + '…' }
+        Write-Host ("    ・{0}｜{1} {2}「{3}」" -f [string]$t.フォルダ, [string]$t.受信日時, [string]$t.差出人, $rsSubj)
+        $rsShown++
+    }
+    $rsAns = [string](Read-Host 'リセットを実行する場合は yes と入力して Enter を押してください（それ以外の入力では、何も変更しません）')
+    if ($rsAns.Trim() -ne 'yes') {
+        Write-Host 'リセットは行っていません。何も変更していません。'
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+        exit 0
+    }
+    $rsOk = 0; $rsNg = 0; $rsI = 0
+    foreach ($t in $rsTargets) {
+        $rsI++
+        Write-Progress -Activity 'コピーを削除済みアイテムへ移動中' -Status "$rsI / $($rsTargets.Count)" -PercentComplete (100 * $rsI / $rsTargets.Count)
+        $rsItem = $null
+        try {
+            if ($t.StoreID) { $rsItem = $ns.GetItemFromID($t.EntryID, $t.StoreID) } else { $rsItem = $ns.GetItemFromID($t.EntryID) }
+            # 念のため：今も、そのフォルダにあるメールだけを移す
+            if ($rsItem.Class -ne 43 -or ([string]$rsItem.Parent.FolderPath) -ne [string]$t.FolderPath) { throw '対象のフォルダにないため、移動していません' }
+            $rsItem.Delete()
+            $t.結果 = '削除済みアイテムへ移動'
+            $rsOk++
+        } catch {
+            $t.結果 = '移動できませんでした：' + (Get-ErrorText $_)
+            $rsNg++
+            if (Test-OutlookDisconnected $_) { $rsFatal = 'Outlook との接続が切断されました（Outlook が終了した可能性があります）。'; break }
+        } finally {
+            if ($rsItem) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($rsItem) } catch { } }
+        }
+    }
+    Write-Progress -Activity 'コピーを削除済みアイテムへ移動中' -Completed
+    $rsCsv = Join-Path $logDir ("コピーのリセット_$stamp.csv")
+    try { $rsTargets | Select-Object フォルダ, 受信日時, 差出人, 件名, 結果 | Export-Csv -LiteralPath $rsCsv -NoTypeInformation -Encoding UTF8 } catch { $rsCsv = '' }
+    Write-Host ''
+    Write-Host '================ コピーのリセット 結果 ================'
+    if ($rsFatal) { Write-Host ('※ ' + $rsFatal + ' 処理が完了していません。Outlook を再起動のうえ、再度実行してください。') -ForegroundColor Red }
+    Write-Host "削除済みアイテムへ移動 : $rsOk 件" -ForegroundColor Green
+    if ($rsNg -gt 0) { Write-Host "移動できなかったメール : $rsNg 件（一覧の「結果」の列をご確認ください）" -ForegroundColor Red }
+    $rsRest = $rsTargets.Count - $rsOk - $rsNg
+    if ($rsRest -gt 0) { Write-Host "未処理のまま           : $rsRest 件" -ForegroundColor Red }
+    if ($rsCsv) { Write-Host "一覧 : $rsCsv" }
+    Write-Host '次に「未処理チェック.bat」を実行すると、これらのメールは、再びコピーの対象になります。'
+    Write-Host '結果画面の「確認済み」の記録は、変更していません（解除する場合は、結果画面の「すべてのメール」で確認済みを表示し、「確認済みを一括解除」を押してください）。'
+    Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($rsFatal -or $rsNg -gt 0) { exit 1 }
+    exit 0
+}
+
 if ($Reset) {
     # =======================================================================
     # リセット：このツールがコピーしたメールと、格納したファイルを取り除いて、最初からやり直せるようにする
@@ -5813,7 +6009,7 @@ else {
             $wLink = @($wSorted | Where-Object { [string]$_.確認 -eq '未処理（リンク）' })
             $wPrev = @($wSorted | Where-Object { [string]$_.確認 -eq 'ツールがコピー済み' })
             $wErr  = @($wSorted | Where-Object { [string]$_.確認 -eq '確認できない' })
-            $wHot  = @($wSorted | Where-Object { $wc = [string]$_.確認; $wc.StartsWith('未処理') -or $wc -eq 'コピーした' -or $wc -eq 'コピー失敗' -or $wc -eq '確認できない' })
+            $wHot  = @($wSorted | Where-Object { $wc = [string]$_.確認; $wc.StartsWith('未処理') -or $wc -eq 'コピーした' -or $wc -eq 'ツールがコピー済み' -or $wc -eq 'コピー失敗' -or $wc -eq '確認できない' })
             $wCopy = @($wSorted | Where-Object { [string]$_.確認 -eq 'コピーもれ？' })
             $wSave = @($wSorted | Where-Object { [string]$_.確認 -eq '保存もれ？' })
             $wSaveLink = @($wSorted | Where-Object { [string]$_.確認 -eq '保存もれ？（リンク）' })
@@ -5823,18 +6019,12 @@ else {
             $wDone = @($wSorted | Where-Object { [string]$_.確認 -eq '処理済み' })
             $wHotCols = @('確認', '受信日時', '差出人', '件名', '添付ファイル', 'コピー先', '理由')
             $wHotTitle = "要対応のメール：$($wHot.Count) 件（今回コピー済み $($wNew.Count) 件"
+            if ($wPrev.Count -gt 0) { $wHotTitle += "／前回までにコピー済み $($wPrev.Count) 件" }
             if ($wFail.Count -gt 0) { $wHotTitle += "／コピー失敗 $($wFail.Count) 件" }
             if ($wErr.Count -gt 0) { $wHotTitle += "／判定不可 $($wErr.Count) 件" }
             if ($wRest.Count -gt 0) { $wHotTitle += "／未コピーの請求書 $($wRest.Count) 件" }
             $wHotTitle += "／請求書（リンク） $($wLink.Count) 件）"
             $wBoxes = @()
-            if ($wPrev.Count -gt 0) {
-                $wBoxes += [pscustomobject]@{
-                    Title = "前回までにコピー済みのメール：$($wPrev.Count) 件"
-                    Lead  = '本ツールがコピー先へコピー済みで、担当者の控えフォルダには未登録のメールです。確認が未了の場合はご確認ください。'
-                    Kind  = 'blue'; Rows = $wPrev; Cols = @('確認', '受信日時', '差出人', '件名', '添付ファイル', 'コピー先'); Fold = $true
-                }
-            }
             if ($wCopy.Count -gt 0) {
                 $wBoxes += [pscustomobject]@{
                     Title = "コピー漏れの疑いがあるメール：$($wCopy.Count) 件"
@@ -5869,9 +6059,9 @@ else {
             # 上の説明（1 行目が見出し、2 行目からは箇条書き）
             $wLines = @()
             $wLines += "$($since.ToString('yyyy/MM/dd')) 以降に受信したメール $count 件を確認しました。" + $wCopyNote
-            $wLines += "要対応のメールは $($wHot.Count) 件です（最上部の赤い表）：今回コピー済み $($wNew.Count) 件、請求書（リンク） $($wLink.Count) 件" + $(if ($wRest.Count -gt 0) { "、未コピーの請求書 $($wRest.Count) 件" } else { '' }) + $(if ($wFail.Count -gt 0) { "、コピー失敗 $($wFail.Count) 件" } else { '' }) + $(if ($wErr.Count -gt 0) { "、判定不可 $($wErr.Count) 件" } else { '' }) + '。'
-            $wLines += 'コピー済みのメールは、内容を確認のうえ PDF を保存してください。請求書（リンク）は、リンクからの取得を担当者が行ってください。'
-            $wLines += "確認推奨：コピー漏れの疑い $($wCopy.Count) 件／保存漏れの疑い $($wSave.Count) 件（請求書（リンク）は $($wSaveLink.Count) 件）／要確認 $($wChk.Count) 件" + $(if ($wPrev.Count -gt 0) { "／前回までにコピー済み $($wPrev.Count) 件" } else { '' }) + '。'
+            $wLines += "要対応のメールは $($wHot.Count) 件です（最上部の赤い表）：今回コピー済み $($wNew.Count) 件" + $(if ($wPrev.Count -gt 0) { "、前回までにコピー済み $($wPrev.Count) 件" } else { '' }) + "、請求書（リンク） $($wLink.Count) 件" + $(if ($wRest.Count -gt 0) { "、未コピーの請求書 $($wRest.Count) 件" } else { '' }) + $(if ($wFail.Count -gt 0) { "、コピー失敗 $($wFail.Count) 件" } else { '' }) + $(if ($wErr.Count -gt 0) { "、判定不可 $($wErr.Count) 件" } else { '' }) + '。'
+            $wLines += 'コピー済みのメール（前回までの分は、担当者の控えフォルダに未登録のもの）は、内容を確認のうえ PDF を保存してください。請求書（リンク）は、リンクからの取得を担当者が行ってください。'
+            $wLines += "確認推奨：コピー漏れの疑い $($wCopy.Count) 件／保存漏れの疑い $($wSave.Count) 件（請求書（リンク）は $($wSaveLink.Count) 件）／要確認 $($wChk.Count) 件。"
             $wLines += "対応不要：処理済み $($wDone.Count) 件、対応不要（推定） $($wNo.Count) 件。担当者が処理済みかどうかは、担当者の控えフォルダに同一メールが存在するかどうかで判定しています。"
             $wLines += '本ツールは、PDF の保存、分類項目・フラグの変更を行いません。元のメールは変更していません。'
             if ($scRoot) { $wLines += "保存漏れは、保存先フォルダ（$scRoot）と照合して確認しました。" }
