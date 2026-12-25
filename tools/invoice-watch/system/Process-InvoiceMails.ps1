@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-11'
+$ToolVersion = '2026-12-25-12'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -2206,22 +2206,22 @@ function ConvertTo-JsObject {
 #   番号は、Write-Report と同じ付け方（メールの行に、上から順）。「メールを開く.bat」の番号と同じになる
 function Write-WatchApp {
     param($Rows, [string]$HtmlPath, [string]$TableName = '', [string]$CsvName = '', [string]$Sub = '', [string]$Lead = '', [string]$CopyNote = '', [string[]]$Notes = @(), [string]$Fatal = '', [bool]$TagMode = $false, [string]$Version = '', [string[]]$CopyLines = @(), [string]$CopyPlace = '')
-    $copyGap = '保存先に PDF はあるのに、人の控えのフォルダに、このメールのコピーが見当たりません。控えへのコピーを忘れていないか、見てください。'
-    if ($TagMode) { $copyGap = '処理済みの印（分類項目）や、保存先の PDF はあるのに、人の控えのフォルダに、このメールのコピーが見当たりません。控えへのコピーを忘れていないか、見てください。' }
+    $copyGap = '保存先に PDF はありますが、担当者の控えフォルダにこのメールのコピーが見当たりません。控えへのコピー漏れがないかご確認ください。'
+    if ($TagMode) { $copyGap = '処理済みの分類項目、または保存先の PDF はありますが、担当者の控えフォルダにこのメールのコピーが見当たりません。控えへのコピー漏れがないかご確認ください。' }
     $defs = @(
-        @('コピー失敗', 'コピーできなかった', 'todo', 'うまくいかなかった', 'red', 'ツールがコピーしようとして、できませんでした。メールを開いて、いつもの手順で、手でコピーしてください。できなかったわけは、下の「ツールが見たところ」にあります。'),
-        @('確認できない', '確かめられなかった', 'todo', 'うまくいかなかった', 'red', 'ツールが、このメールの中を確かめられませんでした。メールを開いて、請求書かどうかを見てください。'),
-        @('コピーした', 'コピーした', 'todo', '請求書', 'green', 'ツールが、このメールをコピー先へコピーしました。メールを開いて中身を確かめ、請求書の PDF を保存してください。'),
-        @('ツールがコピー済み', 'コピーした', 'todo', '請求書', 'green', 'ツールが、このメールをコピー先へコピーしました。メールを開いて中身を確かめ、請求書の PDF を保存してください。'),
-        @('未処理（請求書）', 'まだの請求書', 'todo', '請求書', 'red', '請求書らしいメールですが、人の控えにも、コピー先にもありません。メールを開いて確かめ、いつもの手順で処理してください。'),
-        @('未処理（リンク）', 'リンクの請求書', 'todo', 'リンクの請求書', 'amber', 'リンクから請求書を受け取るメールです。メールを開いてリンクから請求書を受け取り、いつもの手順で処理してください。'),
-        @('要確認', '要確認', 'maybe', '要確認', 'yellow', '請求書かもしれませんが、ツールには言い切れません。人はまだ処理していません。メールを開いて、請求書かどうかを見てください。'),
-        @('コピーもれ？', 'コピーもれかも', 'maybe', 'もれかも', 'amber', $copyGap),
-        @('保存もれ？', '保存もれかも', 'maybe', 'もれかも', 'amber', '人はコピー済みですが、請求書の PDF が、保存先の同じ月のフォルダに見当たりません。保存を忘れていないか、見てください。印刷し直したり、まとめて保存したときは、保存してあっても、ここに出ることがあります。'),
-        @('保存もれ？（リンク）', 'リンクの保存もれかも', 'maybe', 'もれかも', 'yellow', '人はコピー済みの、リンクの請求書です。保存先に、それらしいファイルが見当たりません（目安です）。保存を忘れていないか、見てください。'),
-        @('処理済み', '人が処理済み', 'ok', '', 'ok', '人がコピー済みで、問題は見当たりません。何もしなくて大丈夫です。'),
-        @('対応不要らしい', '対応不要らしい', 'ok', '', 'gray', '再送の古いほう、同じ添付のメール、ほかの書類などです。たぶん、何もしなくて大丈夫です。'),
-        @('確認済み', '出さない印つき', 'ok', '', 'gray', '人が Outlook で「次から出さない」ための分類項目を付けたメールです。何もしなくて大丈夫です。')
+        @('コピー失敗', 'コピー失敗', 'todo', 'エラー', 'red', 'コピー処理に失敗しました。メールを開き、通常の手順で手動コピーしてください。失敗の理由は、下の「判定理由」に記載しています。'),
+        @('確認できない', '判定不可', 'todo', 'エラー', 'red', '本ツールでは、このメールの内容を判定できませんでした。メールを開き、請求書に該当するかをご確認ください。'),
+        @('コピーした', 'コピー済み', 'todo', '請求書（添付）', 'green', 'コピー先へのコピーが完了しています。メールを開いて内容を確認し、請求書の PDF を保存してください。'),
+        @('ツールがコピー済み', 'コピー済み', 'todo', '請求書（添付）', 'green', 'コピー先へのコピーが完了しています。メールを開いて内容を確認し、請求書の PDF を保存してください。'),
+        @('未処理（請求書）', '未コピー', 'todo', '請求書（添付）', 'red', '請求書と判定しましたが、担当者の控えにもコピー先にも存在しません。メールを開いて確認し、通常の手順で処理してください。'),
+        @('未処理（リンク）', '未処理', 'todo', '請求書（リンク）', 'amber', 'リンクから請求書を取得するメールです。メールを開いてリンクから請求書を取得し、通常の手順で処理してください。'),
+        @('要確認', '要確認', 'maybe', '要確認', 'yellow', '請求書の可能性がありますが、本ツールでは判定できませんでした。担当者は未処理です。メールを開き、請求書に該当するかをご確認ください。'),
+        @('コピーもれ？', 'コピー漏れの疑い', 'maybe', '処理漏れの疑い', 'amber', $copyGap),
+        @('保存もれ？', '保存漏れの疑い', 'maybe', '処理漏れの疑い', 'amber', '担当者によるコピーは完了していますが、請求書の PDF が保存先の該当月フォルダに見当たりません。保存漏れがないかご確認ください。再印刷や一括保存を行った場合は、保存済みでも表示されることがあります。'),
+        @('保存もれ？（リンク）', '保存漏れの疑い（リンク）', 'maybe', '処理漏れの疑い', 'yellow', '担当者がコピー済みの、リンクの請求書です。保存先に該当するファイルが見当たりません（目安）。保存漏れがないかご確認ください。'),
+        @('処理済み', '処理済み', 'ok', '', 'ok', '担当者によるコピーが完了しており、問題は見当たりません。対応は不要です。'),
+        @('対応不要らしい', '対応不要（推定）', 'ok', '', 'gray', '再送の旧版、同一添付のメール、請求書以外の書類などです。対応は不要と推定されます。'),
+        @('確認済み', '除外設定済み', 'ok', '', 'gray', '担当者が Outlook で除外用の分類項目を付けたメールです。対応は不要です。')
     )
     $stJson = New-Object System.Collections.Generic.List[string]
     foreach ($d in $defs) { $stJson.Add((ConvertTo-JsObject @('name', $d[0], 'label', $d[1], 'group', $d[2], 'sub', $d[3], 'kind', $d[4], 'todo', $d[5]))) }
@@ -2457,22 +2457,22 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
 </style></head><body>
 <header class="top">
   <div class="brand"><div class="logo">請</div><div style="min-width:0"><div class="t1">請求メール 未処理チェック</div><div class="t2" id="sub"></div></div></div>
-  <div class="prog"><div class="progt"><span>やること</span><span id="progn"></span></div><div class="bar"><i id="bar"></i></div></div>
-  <div class="search" id="sbox"><input id="q" type="text" autocomplete="off" placeholder="さがす（差出人・件名・ファイル名など）" aria-label="さがす"><button id="qx" type="button" title="さがす文字を消す" aria-label="さがす文字を消す">×</button></div>
+  <div class="prog"><div class="progt"><span>要対応</span><span id="progn"></span></div><div class="bar"><i id="bar"></i></div></div>
+  <div class="search" id="sbox"><input id="q" type="text" autocomplete="off" placeholder="検索（差出人・件名・ファイル名など）" aria-label="検索"><button id="qx" type="button" title="検索条件をクリア" aria-label="検索条件をクリア">×</button></div>
 </header>
 <div class="alert" id="alert" hidden></div>
-<noscript><p>この画面を表示できません（ブラウザーの設定で、スクリプトが止められています）。同じフォルダにある、名前の終わりが「_表.html」の一覧か、CSV を開いてください。</p></noscript>
+<noscript><p>この画面を表示できません（ブラウザーの設定でスクリプトが無効になっています）。同じフォルダにある、ファイル名の末尾が「_表.html」の一覧表、または CSV をご利用ください。</p></noscript>
 <div class="body">
-  <button class="strip" id="sideOpen" type="button" title="左の分類を出す"><span>＋分類を出す</span></button>
+  <button class="strip" id="sideOpen" type="button" title="分類パネルを表示"><span>＋分類を表示</span></button>
   <nav class="side" id="side" aria-label="分類"></nav>
-  <button class="strip" id="listOpen" type="button" title="メールの一覧を出す"><span>＋一覧を出す</span></button>
+  <button class="strip" id="listOpen" type="button" title="一覧パネルを表示"><span>＋一覧を表示</span></button>
   <section class="list" aria-label="メールの一覧">
     <div class="lhead">
-      <h2><span id="ltitle"></span><small id="lcount"></small><button class="pbtn" id="listHide" type="button" title="一覧をかくして、右を広く使う">◀ かくす</button></h2>
+      <h2><span id="ltitle"></span><small id="lcount"></small><button class="pbtn" id="listHide" type="button" title="一覧パネルを閉じて、詳細を広く表示">◀ 閉じる</button></h2>
       <p class="lhint" id="lhint"></p>
       <div class="ltools">
-        <label>並び順 <select id="sort"><option value="rank">大事な順</option><option value="new">新しい順</option><option value="old">古い順</option><option value="from">差出人の順</option></select></label>
-        <label><input type="checkbox" id="hide" checked> 確認したメールをかくす</label>
+        <label>並び替え <select id="sort"><option value="rank">優先度順</option><option value="new">受信日時（新しい順）</option><option value="old">受信日時（古い順）</option><option value="from">差出人順</option></select></label>
+        <label><input type="checkbox" id="hide" checked> 確認済みを非表示</label>
       </div>
       <p class="hid" id="hidnote" hidden></p>
       <p class="other" id="other" hidden></p>
@@ -2488,31 +2488,31 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   var D = JSON.parse(document.getElementById('data').textContent);
   var meta = D.meta || {}, states = D.states || [], rows = D.rows || [];
   var GROUPS = [
-    { id: 'todo', label: 'やること', hint: '人の確認が必要なメールです。上から順に見てください。' },
-    { id: 'maybe', label: '念のため見る', hint: '請求書かもしれないメール（要確認）と、もれかもしれないメールです。時間のあるときに見てください。' },
-    { id: 'ok', label: '問題なし', hint: '何もしなくてよいメールです。' }
+    { id: 'todo', label: '要対応', hint: '担当者による対応が必要なメールです。上から順にご確認ください。' },
+    { id: 'maybe', label: '確認推奨', hint: '請求書の可能性があるメール（要確認）と、処理漏れの疑いがあるメールです。優先度は低めです。' },
+    { id: 'ok', label: '対応不要', hint: '対応の必要がないメールです。' }
   ];
   var SUBHINT = {
-    '請求書': '添付の請求書があるメールです。中身を確かめて、PDF を保存してください。',
-    'リンクの請求書': 'リンクから請求書を受け取るメールです。',
-    'うまくいかなかった': 'コピーできなかったメールと、ツールが中を確かめられなかったメールです。',
-    '要確認': '請求書かもしれないが、ツールには言い切れないメールです。',
-    'もれかも': 'コピーや保存を忘れているかもしれないメールです。'
+    '請求書（添付）': '請求書が添付されているメールです。内容を確認のうえ、PDF を保存してください。',
+    '請求書（リンク）': 'リンクから請求書を取得するメールです。',
+    'エラー': 'コピーに失敗したメール、および本ツールで内容を判定できなかったメールです。',
+    '要確認': '請求書の可能性がありますが、本ツールでは判定できなかったメールです。',
+    '処理漏れの疑い': 'コピーまたは保存が漏れている可能性があるメールです。'
   };
   // はじめの画面に出す「やること」の行（上から順に進める）
   var STEP = {
-    'うまくいかなかった': 'ツールがコピーできなかった・確かめられなかったメールです。メールを開いて、手で処理します。',
-    '請求書': 'メールを開いて中身を確かめ、請求書の PDF を保存します。',
-    'リンクの請求書': 'メールを開いて、リンクから請求書を受け取り、保存します。',
-    '要確認': '請求書かどうかを見ます。請求書なら、いつもの手順で処理します。',
-    'もれかも': 'コピーや保存を忘れていないかを見ます。'
+    'エラー': 'コピー失敗・判定不可のメールです。メールを開き、手動で処理してください。',
+    '請求書（添付）': 'メールを開いて内容を確認し、請求書の PDF を保存してください。',
+    '請求書（リンク）': 'メールを開き、リンクから請求書を取得して保存してください。',
+    '要確認': '請求書に該当するかを確認し、該当する場合は通常の手順で処理してください。',
+    '処理漏れの疑い': 'コピー・保存の漏れがないかを確認してください。'
   };
   var stBy = {};
   states.forEach(function (s, i) { s.i = i; stBy[s.name] = s; });
   function norm(t) { t = String(t == null ? '' : t); try { t = t.normalize('NFKC'); } catch (e) { } return t.toLowerCase(); }
   rows.forEach(function (r, i) {
     r.i = i;
-    if (!stBy[r.st]) { var ns = { name: r.st, label: r.st || '（なし）', group: 'maybe', kind: 'gray', todo: '', i: states.length }; states.push(ns); stBy[r.st] = ns; }
+    if (!stBy[r.st]) { var ns = { name: r.st, label: r.st || '（未分類）', group: 'maybe', kind: 'gray', todo: '', i: states.length }; states.push(ns); stBy[r.st] = ns; }
     r.s = stBy[r.st];
     r.key = r.key || ('n' + r.no);
     r.text = norm([r.from, r.subj, r.att, r.why, r.sf, r.cp, r.fo, r.cat, r.st, r.s.label, r.mt].join('\n'));
@@ -2549,7 +2549,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     return r.st === v.slice(2);
   }
   function viewInfo(v) {
-    if (v === 'all') { return { title: 'すべてのメール', hint: '調べたメールのうち、一覧に出しているすべてです。' }; }
+    if (v === 'all') { return { title: 'すべてのメール', hint: '調査対象のうち、一覧に掲載している全メールです。' }; }
     if (v.slice(0, 2) === 'g:') { for (var i = 0; i < GROUPS.length; i++) { if (GROUPS[i].id === v.slice(2)) { return { title: GROUPS[i].label, hint: GROUPS[i].hint }; } } }
     if (v.slice(0, 2) === 'u:') { var sb = v.slice(2).split('|')[1]; return { title: sb, hint: SUBHINT[sb] || '' }; }
     var s = stBy[v.slice(2)]; return { title: s ? s.label : v.slice(2), hint: s ? s.todo : '' };
@@ -2565,18 +2565,18 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     b.appendChild(el('span', 'lb', label));
     var ct = el('span', 'ct');
     if (group === 'ok' || v === 'all') { ct.textContent = String(total); }
-    else if (total > 0 && left === 0) { ct.textContent = '✔'; ct.title = total + ' 件すべて確認しました'; }
-    else { ct.textContent = String(left); if (left > 0) { ct.className += ' left'; } if (left !== total) { ct.title = total + ' 件のうち、残り ' + left + ' 件'; } }
+    else if (total > 0 && left === 0) { ct.textContent = '✔'; ct.title = total + ' 件すべて確認済み'; }
+    else { ct.textContent = String(left); if (left > 0) { ct.className += ' left'; } if (left !== total) { ct.title = total + ' 件中、未確認 ' + left + ' 件'; } }
     b.appendChild(ct);
     b.onclick = function () { setView(v); };
     return b;
   }
   function renderSide() {
     var side = $('side'); side.textContent = '';
-    var stp = el('div', 'sidetop'), shb = el('button', 'pbtn', '◀ 分類をかくす'); shb.type = 'button'; shb.id = 'sideHide'; shb.title = '左の分類をかくして、広く使う';
+    var stp = el('div', 'sidetop'), shb = el('button', 'pbtn', '◀ 分類を閉じる'); shb.type = 'button'; shb.id = 'sideHide'; shb.title = '分類パネルを閉じて、広く表示';
     shb.onclick = function () { setPanel('noside', true); }; stp.appendChild(shb); side.appendChild(stp);
     var home = el('button', 'nav home' + (sel < 0 ? ' cur' : ''), null);
-    home.type = 'button'; home.appendChild(el('span', 'lb', 'はじめの画面')); home.onclick = function () { sel = -1; document.body.classList.add('showd'); refresh(); };
+    home.type = 'button'; home.appendChild(el('span', 'lb', 'ホーム')); home.onclick = function () { sel = -1; document.body.classList.add('showd'); refresh(); };
     side.appendChild(home);
     GROUPS.forEach(function (g) {
       var box = el('div', 'g-' + g.id);
@@ -2593,8 +2593,8 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     });
     var all = navButton('all', 'すべてのメール', 'grp', 'all'); side.appendChild(all);
     var foot = el('div', 'sidefoot');
-    foot.appendChild(el('div', null, '数字は、まだ確認していない件数です。'));
-    if (meta.table) { var a = el('a', null, '表で見る（前の画面）'); a.href = encodeURIComponent(meta.table); a.target = '_blank'; a.rel = 'noopener'; var d = el('div'); d.style.marginTop = '6px'; d.appendChild(a); foot.appendChild(d); }
+    foot.appendChild(el('div', null, '数字は未確認の件数です。'));
+    if (meta.table) { var a = el('a', null, '一覧表で表示（旧画面）'); a.href = encodeURIComponent(meta.table); a.target = '_blank'; a.rel = 'noopener'; var d = el('div'); d.style.marginTop = '6px'; d.appendChild(a); foot.appendChild(d); }
     side.appendChild(foot);
   }
 
@@ -2602,7 +2602,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   function renderProg() {
     var total = count('g:todo', false), left = count('g:todo', true);
     $('progn').textContent = '';
-    if (total === 0) { $('progn').appendChild(el('b', null, 'ありません')); $('bar').style.width = '100%'; return; }
+    if (total === 0) { $('progn').appendChild(el('b', null, '該当なし')); $('bar').style.width = '100%'; return; }
     $('progn').appendChild(el('span', null, '残り '));
     $('progn').appendChild(el('b', null, String(left)));
     $('progn').appendChild(el('span', null, ' 件 ／ ' + total + ' 件'));
@@ -2630,28 +2630,28 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     var info = viewInfo(view), box = $('items'), q = norm(query).trim();
     shown = compute();
     $('ltitle').textContent = info.title;
-    $('lcount').textContent = shown.length + ' 件' + (q ? '（「' + query.trim() + '」でさがした結果）' : '');
+    $('lcount').textContent = shown.length + ' 件' + (q ? '（「' + query.trim() + '」の検索結果）' : '');
     $('lhint').textContent = info.hint || '';
     $('hide').checked = hideDone;
     var hn = $('hidnote'), hidden = 0, hi; hn.textContent = ''; hn.hidden = true;
     if (hideDone) { for (hi = 0; hi < rows.length; hi++) { if (inView(rows[hi], view) && !(q && rows[hi].text.indexOf(q) < 0) && isDone(rows[hi]) && rows[hi].i !== sel) { hidden++; } } }
     if (hidden > 0) {
-      hn.appendChild(document.createTextNode('確認ずみ ' + hidden + ' 件をかくしています。'));
-      var hb = el('button', null, '表示する'); hb.type = 'button'; hb.onclick = function () { hideDone = false; renderList(); if (sel >= 0) { renderDetail(); } };
+      hn.appendChild(document.createTextNode('確認済み ' + hidden + ' 件を非表示にしています。'));
+      var hb = el('button', null, '表示'); hb.type = 'button'; hb.onclick = function () { hideDone = false; renderList(); if (sel >= 0) { renderDetail(); } };
       hn.appendChild(hb); hn.hidden = false;
     }
     var other = $('other'); other.textContent = ''; other.hidden = true;
     if (q && view !== 'all') {
       var n = 0; for (var i = 0; i < rows.length; i++) { if (rows[i].text.indexOf(q) >= 0) { n++; } }
-      if (n > shown.length) { var ob = el('button', null, 'すべてのメールからさがす（' + n + ' 件）'); ob.type = 'button'; ob.onclick = function () { setView('all'); }; other.appendChild(ob); other.hidden = false; }
+      if (n > shown.length) { var ob = el('button', null, 'すべてのメールから検索（' + n + ' 件）'); ob.type = 'button'; ob.onclick = function () { setView('all'); }; other.appendChild(ob); other.hidden = false; }
     }
     box.textContent = '';
     if (shown.length === 0) {
       var em = el('div', 'empty'), total = count(view, false);
-      if (q) { em.appendChild(el('b', null, '「' + query.trim() + '」に合うメールは、ありません。')); em.appendChild(el('span', null, '文字を短くするか、左の「すべてのメール」でさがしてください。')); }
-      else if (total > 0) { em.appendChild(el('span', 'big', '✔')); em.appendChild(el('b', null, 'この分類のメールは、すべて確認しました。')); em.appendChild(el('span', null, '上の「表示する」を押すと、もう一度見られます。')); }
-      else if (view === 'g:todo') { em.appendChild(el('span', 'big', '✔')); em.appendChild(el('b', null, '人の確認が必要なメールは、ありません。')); em.appendChild(el('span', null, '左の「念のため見る」も、時間のあるときに見てください。')); }
-      else { em.appendChild(el('b', null, 'この分類のメールは、ありません。')); }
+      if (q) { em.appendChild(el('b', null, '「' + query.trim() + '」に該当するメールはありません。')); em.appendChild(el('span', null, '検索語を短くするか、「すべてのメール」で検索してください。')); }
+      else if (total > 0) { em.appendChild(el('span', 'big', '✔')); em.appendChild(el('b', null, 'この分類のメールは、すべて確認済みです。')); em.appendChild(el('span', null, '上の「表示」を押すと、再度確認できます。')); }
+      else if (view === 'g:todo') { em.appendChild(el('span', 'big', '✔')); em.appendChild(el('b', null, '対応が必要なメールはありません。')); em.appendChild(el('span', null, '「確認推奨」のメールも、お時間のあるときにご確認ください。')); }
+      else { em.appendChild(el('b', null, 'この分類に該当するメールはありません。')); }
       box.appendChild(em);
       return;
     }
@@ -2660,7 +2660,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
       var it = el('div', 'it' + (r.i === sel ? ' sel' : '') + (isDone(r) ? ' done' : ''));
       it.setAttribute('data-i', String(r.i));
       var ck = el('button', 'ck' + (isDone(r) ? ' on' : ''), '✔'); ck.type = 'button';
-      ck.title = isDone(r) ? '「確認した」の印を外す' : '「確認した」の印を付ける（この画面だけのメモです）';
+      ck.title = isDone(r) ? '確認済みを解除' : '確認済みにする（この画面内のメモです）';
       ck.setAttribute('aria-label', ck.title);
       ck.onclick = function (ev) { ev.stopPropagation(); toggleDone(r); };
       it.appendChild(ck);
@@ -2691,24 +2691,24 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   }
   function renderOverview(d) {
     var ov = el('div', 'ov');
-    var bar = el('div', 'dbar'); var bk = el('button', 'sbtn back', '一覧を見る →'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(el('span', 'sp')); bar.appendChild(bk); ov.appendChild(bar);
-    ov.appendChild(el('h2', null, 'やること'));
+    var bar = el('div', 'dbar'); var bk = el('button', 'sbtn back', '一覧を表示 →'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(el('span', 'sp')); bar.appendChild(bk); ov.appendChild(bar);
+    ov.appendChild(el('h2', null, '対応状況'));
     var steps = stepList(), firstOpen = -1, k;
     for (k = 0; k < steps.length; k++) { if (steps[k].left > 0) { firstOpen = k; break; } }
     if (steps.length === 0) {
-      var fin0 = el('div', 'allok'); fin0.appendChild(el('span', 'big', '✔')); fin0.appendChild(el('b', null, '人の確認が必要なメールは、ありません。')); ov.appendChild(fin0);
+      var fin0 = el('div', 'allok'); fin0.appendChild(el('span', 'big', '✔')); fin0.appendChild(el('b', null, '対応が必要なメールはありません。')); ov.appendChild(fin0);
     } else {
-      ov.appendChild(el('p', 'lead', firstOpen < 0 ? 'すべて確認しました。おつかれさまでした。' : '上から順に進めてください。ボタンを押すと、その分類の、まだ見ていないメールが開きます。'));
+      ov.appendChild(el('p', 'lead', firstOpen < 0 ? 'すべて確認済みです。' : '上から順に対応してください。「開始」を押すと、未確認のメールが順に表示されます。'));
       var sl = el('div', 'steps');
       steps.forEach(function (st, n) {
-        if (st.group === 'maybe' && (n === 0 || steps[n - 1].group !== 'maybe')) { sl.appendChild(el('div', 'later', 'ここからは、時間のあるときに')); }
+        if (st.group === 'maybe' && (n === 0 || steps[n - 1].group !== 'maybe')) { sl.appendChild(el('div', 'later', '以下は優先度：低（お時間のあるときにご確認ください）')); }
         var c = el('div', 'step' + (st.left === 0 ? ' fin' : '') + (n === firstOpen ? ' now' : ''));
         c.appendChild(el('span', 'num', st.left === 0 ? '✔' : String(n + 1)));
         var mid = el('div', 'smid');
-        var h = el('div', 'st1'); h.appendChild(el('b', null, st.sub)); h.appendChild(el('span', 'cnt', st.left === 0 ? st.total + ' 件すべて確認しました' : '残り ' + st.left + ' 件' + (st.left !== st.total ? '（全部で ' + st.total + ' 件）' : '')));
+        var h = el('div', 'st1'); h.appendChild(el('b', null, st.sub)); h.appendChild(el('span', 'cnt', st.left === 0 ? st.total + ' 件すべて確認済み' : '未確認 ' + st.left + ' 件' + (st.left !== st.total ? '（全 ' + st.total + ' 件）' : '')));
         mid.appendChild(h); mid.appendChild(el('div', 'st2', STEP[st.sub] || SUBHINT[st.sub] || ''));
         c.appendChild(mid);
-        var go = el('button', 'btn' + (n === firstOpen ? ' pri' : ''), st.left === 0 ? 'もう一度見る' : (st.left !== st.total ? '続きから →' : '始める →')); go.type = 'button';
+        var go = el('button', 'btn' + (n === firstOpen ? ' pri' : ''), st.left === 0 ? '再確認' : (st.left !== st.total ? '再開 →' : '開始 →')); go.type = 'button';
         go.onclick = function () { startStep(st.view); };
         c.appendChild(go);
         sl.appendChild(c);
@@ -2716,43 +2716,43 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
       ov.appendChild(sl);
     }
     var okn = count('g:ok', false);
-    var okp = el('p', 'okline'); okp.appendChild(document.createTextNode('問題なし（何もしなくてよいメール）：' + okn + ' 件　'));
-    if (okn > 0) { var okb = el('button', 'lnk', '見る'); okb.type = 'button'; okb.onclick = function () { setView('g:ok'); document.body.classList.remove('showd'); }; okp.appendChild(okb); }
+    var okp = el('p', 'okline'); okp.appendChild(document.createTextNode('対応不要：' + okn + ' 件　'));
+    if (okn > 0) { var okb = el('button', 'lnk', '表示'); okb.type = 'button'; okb.onclick = function () { setView('g:ok'); document.body.classList.remove('showd'); }; okp.appendChild(okb); }
     ov.appendChild(okp);
-    var res = el('details', 'card res'); res.appendChild(el('summary', null, '今回コピーしたメール'));
+    var res = el('details', 'card res'); res.appendChild(el('summary', null, '今回のコピー結果'));
     res.open = !ui.copyClosed; res.ontoggle = function () { ui.copyClosed = !res.open; saveUi(); };
     var lines = meta.lines || [];
     if (lines.length > 0) {
       var cl = el('ul', 'cplist'); lines.forEach(function (t) { if (t) { cl.appendChild(el('li', null, t)); } }); res.appendChild(cl);
       if (meta.place) { res.appendChild(el('p', 'tip', meta.place)); }
-    } else { res.appendChild(el('p', 'sent', meta.copy || 'コピーしたメールは、ありません。')); }
+    } else { res.appendChild(el('p', 'sent', meta.copy || 'コピーしたメールはありません。')); }
     ov.appendChild(res);
-    var more = el('details', 'card more'); more.appendChild(el('summary', null, 'くわしい説明・使い方'));
+    var more = el('details', 'card more'); more.appendChild(el('summary', null, '詳細・操作方法'));
     more.open = !!ui.moreOpen; more.ontoggle = function () { ui.moreOpen = more.open; saveUi(); };
-    more.appendChild(el('h3', null, 'ツールがしたこと・していないこと'));
+    more.appendChild(el('h3', null, '処理内容'));
     var ul = el('ul');
     if (lines.length > 0 && meta.copy) { ul.appendChild(el('li', null, meta.copy)); }
     (meta.notes || []).forEach(function (t) { if (t) { ul.appendChild(el('li', null, t)); } }); more.appendChild(ul);
-    more.appendChild(el('h3', null, 'この画面の使い方'));
+    more.appendChild(el('h3', null, '操作方法'));
     var ol = el('ol');
-    ['左で分類をえらぶと、まん中にメールが並びます。まずは「やること」を上から見てください。',
-      '「確認した」を付けたメールは、次からは一覧にかくれます。一覧の上の「表示する」で、いつでも見られます。',
-      '左の分類と、まん中の一覧は、「◀ かくす」でかくせます。かくしたあとは、左はしの「＋ 分類を出す」「＋ 一覧を出す」で、もどせます。',
-      'メールをえらぶと、右に「やること」と、ツールがそう判断したわけが出ます。',
-      '「メールを Outlook で開く」で、そのメールが開きます（はじめに 1 回だけ「リンクを使えるようにする.bat」が必要です）。',
-      '見終わったら「確認した → 次のメールへ」を押します。そのメールはうすくなり、次の、まだ見ていないメールへ進みます。その分類が終わると、はじめの画面にもどります。',
-      '「確認した」の印は、このパソコンのこの画面だけのメモです。Outlook のメールは変わりません。まちがえたときは、もう一度押すと外れます。',
-      'キーボード：↑↓ で前後のメール、スペースで「確認した → 次へ」、Enter でメールを開く。'
+    ['ホームの「開始」を押すと、その分類の未確認メールが順に表示されます。「要対応」から順に対応してください。',
+      'メールを選択すると、右側に対応内容と判定理由が表示されます。',
+      '「Outlook でメールを開く」で、該当メールが開きます（初回のみ「リンクを使えるようにする.bat」の実行が必要です）。',
+      '対応が完了したら「確認済みにして次へ」を押します。次の未確認メールに進み、分類内がすべて完了するとホームに戻ります。',
+      '確認済みのメールは、次回以降も一覧では非表示になります。一覧上部の「表示」で、いつでも再表示できます。',
+      '確認済みの記録は、この PC のこの画面内にのみ保存されます。Outlook のメールは変更されません。誤って押した場合は、もう一度押すと解除されます。',
+      '分類パネル・一覧パネルは「◀ 閉じる」で閉じられます。画面左端の「＋分類を表示」「＋一覧を表示」で再表示できます。',
+      'キーボード操作：↑↓ で前後のメール、スペースで「確認済みにして次へ」、Enter でメールを開く。'
     ].forEach(function (t) { ol.appendChild(el('li', null, t)); });
     more.appendChild(ol);
-    if (!lsOk) { more.appendChild(el('p', 'tip', '※ このブラウザーでは「確認した」の印を覚えておけません。画面を閉じると、印は消えます。')); }
-    more.appendChild(el('h3', null, 'ほかの見かた'));
+    if (!lsOk) { more.appendChild(el('p', 'tip', '※ このブラウザーでは確認済みの記録を保存できません。画面を閉じると記録は消えます。')); }
+    more.appendChild(el('h3', null, 'その他の表示形式'));
     var ful = el('ul');
-    if (meta.table) { var li = el('li'); var a = el('a', null, '表で見る（前の画面）'); a.href = encodeURIComponent(meta.table); a.target = '_blank'; a.rel = 'noopener'; li.appendChild(a); li.appendChild(document.createTextNode('：全部を 1 枚の表で見たいとき')); ful.appendChild(li); }
-    if (meta.csv) { ful.appendChild(el('li', null, 'Excel で見るとき：同じフォルダの「' + meta.csv + '」')); }
+    if (meta.table) { var li = el('li'); var a = el('a', null, '一覧表で表示（旧画面）'); a.href = encodeURIComponent(meta.table); a.target = '_blank'; a.rel = 'noopener'; li.appendChild(a); li.appendChild(document.createTextNode('：全件を 1 つの表で確認する場合')); ful.appendChild(li); }
+    if (meta.csv) { ful.appendChild(el('li', null, 'Excel で確認する場合：同じフォルダの「' + meta.csv + '」')); }
     more.appendChild(ful);
     ov.appendChild(more);
-    ov.appendChild(el('div', 'ver', (meta.made ? meta.made + ' に作成' : '') + (meta.version ? '　版 ' + meta.version : '')));
+    ov.appendChild(el('div', 'ver', (meta.made ? '作成日時：' + meta.made : '') + (meta.version ? '　バージョン：' + meta.version : '')));
     d.appendChild(ov);
   }
   // 「やること」の行（まとめた分類ごと。メールがある分類だけ）
@@ -2787,10 +2787,10 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     var r = rows[sel], pos = -1, i;
     for (i = 0; i < shown.length; i++) { if (shown[i].i === sel) { pos = i; break; } }
     var bar = el('div', 'dbar');
-    var bk = el('button', 'sbtn back', '← 一覧にもどる'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(bk);
-    var hm = el('button', 'sbtn homebtn', 'はじめの画面'); hm.type = 'button'; hm.onclick = function () { sel = -1; document.body.classList.add('showd'); refresh(); }; bar.appendChild(hm);
-    var pv = el('button', 'sbtn', '↑ 前のメール'); pv.type = 'button'; pv.disabled = pos <= 0; pv.onclick = function () { move(-1); }; bar.appendChild(pv);
-    var nx = el('button', 'sbtn', '↓ 次のメール'); nx.type = 'button'; nx.disabled = pos < 0 || pos >= shown.length - 1; nx.onclick = function () { move(1); }; bar.appendChild(nx);
+    var bk = el('button', 'sbtn back', '← 一覧に戻る'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(bk);
+    var hm = el('button', 'sbtn homebtn', 'ホーム'); hm.type = 'button'; hm.onclick = function () { sel = -1; document.body.classList.add('showd'); refresh(); }; bar.appendChild(hm);
+    var pv = el('button', 'sbtn', '↑ 前へ'); pv.type = 'button'; pv.disabled = pos <= 0; pv.onclick = function () { move(-1); }; bar.appendChild(pv);
+    var nx = el('button', 'sbtn', '↓ 次へ'); nx.type = 'button'; nx.disabled = pos < 0 || pos >= shown.length - 1; nx.onclick = function () { move(1); }; bar.appendChild(nx);
     if (pos >= 0) { bar.appendChild(el('span', null, (pos + 1) + ' ／ ' + shown.length + ' 件')); }
     bar.appendChild(el('span', 'sp'));
     if (r.no) { bar.appendChild(el('span', null, '番号 ' + r.no)); }
@@ -2803,25 +2803,25 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     if (r.fo) { m.appendChild(el('span', null, 'フォルダ：' + r.fo)); }
     d.appendChild(m);
     var td = el('div', 'todo k-' + r.s.kind);
-    td.appendChild(el('h3', null, r.s.group === 'ok' ? 'やること：なし' : 'やること'));
-    td.appendChild(el('p', null, r.s.todo || 'メールを開いて、確かめてください。'));
+    td.appendChild(el('h3', null, r.s.group === 'ok' ? '対応内容：なし' : '対応内容'));
+    td.appendChild(el('p', null, r.s.todo || 'メールを開いて、内容をご確認ください。'));
     d.appendChild(td);
     var acts = el('div', 'acts');
     if (r.href && /^seikyumail:[0-9A-Fa-f]{16,2000}(\.[0-9A-Fa-f]{16,4000})?$/.test(r.href)) {
-      var a = el('a', 'btn pri', 'メールを Outlook で開く'); a.href = r.href; a.id = 'openmail'; acts.appendChild(a);
+      var a = el('a', 'btn pri', 'Outlook でメールを開く'); a.href = r.href; a.id = 'openmail'; acts.appendChild(a);
     }
     var on = isDone(r);
-    var cb = el('button', 'btn' + (on ? ' okon' : ' ok'), on ? '✔ 確認した（押すと外す）' : '確認した → 次のメールへ'); cb.type = 'button'; cb.onclick = function () { doneAndNext(r); };
+    var cb = el('button', 'btn' + (on ? ' okon' : ' ok'), on ? '✔ 確認済み（クリックで解除）' : '確認済みにして次へ'); cb.type = 'button'; cb.onclick = function () { doneAndNext(r); };
     acts.appendChild(cb);
     d.appendChild(acts);
-    if (r.no) { d.appendChild(el('p', 'tip', 'メールが開かないときは、「メールを開く.bat」を実行して、番号 ' + r.no + ' を入れてください。')); }
+    if (r.no) { d.appendChild(el('p', 'tip', 'メールが開かない場合は、「メールを開く.bat」を実行し、番号 ' + r.no + ' を入力してください。')); }
     var fs = el('div', 'fields');
-    field(fs, 'ツールが見たところ', r.why, true);
+    field(fs, '判定理由', r.why, true);
     field(fs, '添付ファイル', r.att, true);
     field(fs, 'コピー先', r.cp, false);
-    field(fs, '保存先のファイル', r.sf, true);
-    field(fs, '人の処理', r.hum, false);
-    field(fs, 'ツールの見立て', r.mt, false);
+    field(fs, '保存先ファイル', r.sf, true);
+    field(fs, '担当者の処理状況', String(r.hum || '').replace(/^まだ/, '未処理').replace(/^済み/, '処理済み'), false);
+    field(fs, 'ツールの判定', r.mt, false);
     field(fs, '分類項目', r.cat, false);
     if (fs.childNodes.length > 0) { d.appendChild(fs); }
   }
@@ -2883,7 +2883,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
 
   // ---- はじめの表示
   $('sub').textContent = meta.sub || '';
-  if (meta.fatal) { var al = $('alert'); al.hidden = false; al.textContent = '※ ' + meta.fatal + '　最後まで調べられていません。ここに出ているのは、止まるまでの分です。Outlook を開き直して、もう一度実行してください。'; }
+  if (meta.fatal) { var al = $('alert'); al.hidden = false; al.textContent = '※ ' + meta.fatal + '　処理が途中で停止したため、表示は停止時点までの結果です。Outlook を再起動のうえ、再度実行してください。'; }
   // アプリの窓（アドレスバーのない窓）で開いたときに、窓が小さければ、画面いっぱいに広げる（ふつうのタブでは何も起きない）
   try { if (window.outerWidth && window.outerWidth < 1200 && window.screen && window.screen.availWidth >= 1200) { window.moveTo(0, 0); window.resizeTo(window.screen.availWidth, window.screen.availHeight); } } catch (e) { }
   if (ui.noside) { document.body.classList.add('noside'); }
@@ -5697,12 +5697,12 @@ else {
                     if ($wcInv -gt 0)  { $wParts += "請求書 $wcInv 件を「○月分」" }
                     if ($wcLink -gt 0) { $wParts += "リンクの請求書 $wcLink 件を「$WatchLinkFolder」" }
                     if ($wcChk -gt 0)  { $wParts += "要確認のメール $wcChk 件を「$WatchCheckFolder」" }
-                    if ($wcInv -gt 0)  { $wCopyLines += "請求書 $wcInv 件　→　「○月分」" }
-                    if ($wcLink -gt 0) { $wCopyLines += "リンクの請求書 $wcLink 件　→　「$WatchLinkFolder」" }
+                    if ($wcInv -gt 0)  { $wCopyLines += "請求書（添付） $wcInv 件　→　「○月分」" }
+                    if ($wcLink -gt 0) { $wCopyLines += "請求書（リンク） $wcLink 件　→　「$WatchLinkFolder」" }
                     if ($wcChk -gt 0)  { $wCopyLines += "要確認 $wcChk 件　→　「$WatchCheckFolder」" }
-                    if (($wNg - $wNgKeep) -gt 0) { $wCopyLines += "コピーできなかった請求書 $($wNg - $wNgKeep) 件（「やること」のいちばん上にあります）" }
-                    if ($wNgKeep -gt 0) { $wCopyLines += "フォルダへコピーできなかった、リンクの請求書・要確認のメール $wNgKeep 件（分類はそのままです。わけは、メールの「ツールが見たところ」にあります）" }
-                    if ($wOk -gt 0)    { $wCopyPlace = "コピー先：$wPlace（コピーのあと読み直して、$wSeenCount 件があることを確かめました）" }
+                    if (($wNg - $wNgKeep) -gt 0) { $wCopyLines += "コピー失敗（請求書） $($wNg - $wNgKeep) 件：「要対応」の「エラー」に表示しています" }
+                    if ($wNgKeep -gt 0) { $wCopyLines += "コピー失敗（リンク・要確認） $wNgKeep 件：分類は変更していません。理由は各メールの「判定理由」をご確認ください" }
+                    if ($wOk -gt 0)    { $wCopyPlace = "コピー先：$wPlace（コピー後に再読込し、$wSeenCount 件の存在を確認済み）" }
                     if ($wOk -gt 0) { $wCopyNote = "メール $wOk 件を、コピー先（$wPlace）へコピーしました：" + ($wParts -join '、') + "（コピーのあと、コピー先を読み直して、$wSeenCount 件があることを確かめました）。" }
                     else { $wCopyNote = 'コピーできたメールは、ありません。' }
                     if ($wDup.Count -gt 0) { $wCopyNote += "同じメールが 2 通あったもの（$($wDup.Count) 件）は、1 回だけコピーしました。" }
@@ -5791,11 +5791,11 @@ else {
             $wNote = ($wLines -join "`n")
             Write-Report $wSorted $tablePath $csvPath '未処理チェック：人の確認が必要な請求メール' $wNote @('確認', '人の処理', '見立て', '受信日時', '差出人', '件名', '添付ファイル', '理由', '保存先のファイル', 'フォルダ', '分類項目') $wHot $wHotTitle $wHotCols $wBoxes @('コピー先', '判定', '請求日', '優先度', '保存', 'フラグ', '照合', '控えの分類項目') -IdsPath ([IO.Path]::ChangeExtension($htmlPath, '.ids'))
             # ふだん開く画面（左に分類、まん中に一覧、右に内容）
-            $wAppNotes = @('ツールは、PDF の保存、分類項目やフラグの変更をしていません。元のメールは変えていません。', '「人が処理済み」かどうかは、人の控えのフォルダに同じメールがあるかどうかで見ています。')
-            if ($scRoot) { $wAppNotes += "保存もれは、保存先のフォルダ（$scRoot）と突き合わせて調べました。" }
-            else { $wAppNotes += '保存先のフォルダの場所がわからないので、保存もれは調べていません（調べるときは、system\config.json の "Check" の "StorageFolder" に場所を書いてください）。' }
-            if (@($wIgnore).Count -gt 0) { $wAppNotes += "請求書ではないとわかったメールは、人が Outlook で分類項目「$($wIgnore -join '」「')」を付けると、次から「やること」「念のため見る」に出なくなります（ツールは付けません）。" }
-            $wAppSub = "$((Get-Date).ToString('yyyy/MM/dd HH:mm')) に実行　・　$($since.ToString('yyyy/MM/dd')) 以降のメール $count 件"
+            $wAppNotes = @('本ツールは、PDF の保存、分類項目・フラグの変更を行いません。元のメールは変更していません。', '担当者が処理済みかどうかは、担当者の控えフォルダに同一メールが存在するかどうかで判定しています。')
+            if ($scRoot) { $wAppNotes += "保存漏れは、保存先フォルダ（$scRoot）と照合して確認しました。" }
+            else { $wAppNotes += '保存先フォルダが未設定のため、保存漏れは確認していません（確認する場合は、system\config.json の "Check" の "StorageFolder" に保存先を設定してください）。' }
+            if (@($wIgnore).Count -gt 0) { $wAppNotes += "請求書に該当しないと確認したメールは、Outlook で分類項目「$($wIgnore -join '」「')」を付けると、次回以降「要対応」「確認推奨」に表示されなくなります（本ツールは分類項目を付けません）。" }
+            $wAppSub = "実行日時：$((Get-Date).ToString('yyyy/MM/dd HH:mm'))　／　対象：$($since.ToString('yyyy/MM/dd')) 以降の受信メール $count 件"
             $wAppLead = "$($since.ToString('yyyy/MM/dd')) 以降に受信したメール $count 件を調べました。"
             Write-WatchApp -Rows $wSorted -HtmlPath $htmlPath -TableName ([IO.Path]::GetFileName($tablePath)) -CsvName ([IO.Path]::GetFileName($csvPath)) -Sub $wAppSub -Lead $wAppLead -CopyNote $wCopyNote -Notes $wAppNotes -Fatal ([string]$fatal) -TagMode ($HumanDoneCategories.Count -gt 0) -Version $ToolVersion -CopyLines $wCopyLines -CopyPlace $wCopyPlace
             Write-Host ''
