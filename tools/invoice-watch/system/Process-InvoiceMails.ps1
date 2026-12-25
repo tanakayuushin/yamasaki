@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-03'
+$ToolVersion = '2026-12-25-04'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -670,6 +670,26 @@ function Remove-MailCategory {
     $Item.Categories = (@($list | Where-Object { $_ -ne $Name }) -join ', ')
     $Item.Save()
     return $true
+}
+
+# 分類項目の名前を、くらべやすい形にする（空白や全角・半角の違い、終わりの「み」の有無は気にしない。例：「コピー済」と「コピー済み」）
+function ConvertTo-TagKey {
+    param([string]$Name)
+    return ((ConvertTo-MatchText $Name) -replace 'み$', '')
+}
+
+# メールから、名前が合う分類項目だけを外す（ほかの分類項目は残す）。外した名前を返す。何も外さなければ、メールは保存しない
+function Remove-MailTags {
+    param($Item, [string[]]$Names)
+    $keys = @{}
+    foreach ($n in $Names) { if ($n) { $keys[(ConvertTo-TagKey ([string]$n))] = $true } }
+    $list = @(Get-CategoryList ([string]$Item.Categories))
+    $keep = @(); $gone = @()
+    foreach ($c in $list) { if ($keys.ContainsKey((ConvertTo-TagKey ([string]$c)))) { $gone += [string]$c } else { $keep += [string]$c } }
+    if ($gone.Count -eq 0) { return @() }
+    $Item.Categories = ($keep -join ', ')
+    $Item.Save()
+    return $gone
 }
 
 # 同じ中身のファイルが、そのフォルダにすでにあるか
@@ -3671,6 +3691,9 @@ $outlook = New-Object -ComObject Outlook.Application
 $ns      = $outlook.GetNamespace('MAPI')
 $mailbox = [string]$Olk.Mailbox
 $markCategory = [string]$Olk.MarkCategory
+# 未処理チェックのコピーに残さない分類項目：ツールのしるし（MarkCategory）、人の「処理済み」のしるし（Check.DoneCategories）、CopyRemoveCategories
+$TagDropNames = @()
+foreach ($tn in (@($markCategory) + @($HumanDoneCategories) + @($CopyDropCategories))) { if ($tn -and ($TagDropNames -notcontains [string]$tn)) { $TagDropNames += [string]$tn } }
 # 処理したメールに、しるしの分類項目を付けるか。初期値は false（付けない。コピー元にもコピー先にも、分類項目を付けない）
 #   付けるときだけ、config.json の "Outlook" に "AddMarkCategory": true を書く
 $addMark = $false
@@ -4795,7 +4818,8 @@ else {
                             $tmpCopy  = $mail.Copy()
                             $copyItem = $tmpCopy.Move($dest)
                             # コピーに付いてきた分類項目（人が元のメールに付けた「コピー済み」のしるしなど）を、コピーから外す
-                            foreach ($dc in $CopyDropCategories) { try { [void](Remove-MailCategory $copyItem ([string]$dc)) } catch { } }
+                            #   未処理チェックは、コピーにも元のメールにも、分類項目を付けない
+                            try { [void](Remove-MailTags $copyItem $TagDropNames) } catch { }
                             $row.確認 = 'コピーした'
                             $row.コピー先 = $copyLabel + '\' + [string]$row.CopyFolderName
                             # Outlook が答える、コピーの本当の場所
