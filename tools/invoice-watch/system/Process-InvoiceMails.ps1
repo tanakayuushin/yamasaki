@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
 $Config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Olk  = $Config.Outlook
 # このファイルの版（黒い画面の最初に表示する。上書きできているかの確認用）
-$ToolVersion = '2026-12-25-18'
+$ToolVersion = '2026-12-25-19'
 $Flow = $Config.Flow
 # 添付が請求書に見えても、件名・本文に「請求」がないメールは「処理する」にせず「要確認」にする（設定になければ、そうする）
 $RequireTextWord = $true
@@ -2363,8 +2363,8 @@ body.noside .homebtn{display:inline-block}
 .strip:hover{background:#dbe5f5}
 body.noside .side{display:none}
 body.noside #sideOpen{display:flex}
-@media (min-width:1100px){body.nolist .list{display:none}body.nolist #listOpen{display:flex}}
-@media (max-width:1099px){#listHide{display:none}}
+@media (min-width:1100px){body.nolist .list{display:none}body.nolist #listOpen{display:flex}body.home.noov .ov{display:none}body.home.noov #ovOpen{display:flex}}
+@media (max-width:1099px){#listHide,#ovHide{display:none}}
 .card.res summary{cursor:pointer;font-weight:700;font-size:15px}
 .card.res[open] summary{margin-bottom:6px}
 .other{margin:6px 0 0;font-size:12px}
@@ -2513,6 +2513,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     </div>
     <div class="items" id="items" tabindex="0"></div>
   </section>
+  <button class="strip" id="ovOpen" type="button" title="対応状況を表示"><span>＋対応状況を表示</span></button>
   <section class="detail" id="detail" aria-label="メールの内容"></section>
 </div>
 <script type="application/json" id="data">/*DATA*/</script>
@@ -2587,6 +2588,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   function setPanel(cls, off) { ui[cls] = !!off; if (off) { document.body.classList.add(cls); } else { document.body.classList.remove(cls); } saveUi(); }
   var prefHide = (ui.hide !== false);   // 確認したメールは、はじめはかくす
   var view = 'g:todo', query = '', sortBy = 'rank', hideDone = prefHide, sel = -1, shown = [];
+  var home = true;   // ホームにいるあいだだけ、右に「対応状況」を出す。分類を開いているあいだは、えらんだメールだけ（えらんでいなければ、何も出さない）
   var bulkAsk = null, bulkLast = null;   // 一括の確認待ち（どの一覧の何件か）／直前の一括（元に戻す用）
   function $(id) { return document.getElementById(id); }
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) { e.className = cls; } if (text != null) { e.textContent = text; } return e; }
@@ -2623,9 +2625,9 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     var side = $('side'); side.textContent = '';
     var stp = el('div', 'sidetop'), shb = el('button', 'pbtn', '◀ 分類を閉じる'); shb.type = 'button'; shb.id = 'sideHide'; shb.title = '分類パネルを閉じて、広く表示';
     shb.onclick = function () { setPanel('noside', true); }; stp.appendChild(shb); side.appendChild(stp);
-    var home = el('button', 'nav home' + (sel < 0 ? ' cur' : ''), null);
-    home.type = 'button'; home.appendChild(el('span', 'lb', 'ホーム')); home.onclick = function () { sel = -1; document.body.classList.add('showd'); refresh(); };
-    side.appendChild(home);
+    var hb = el('button', 'nav home' + (home ? ' cur' : ''), null);
+    hb.type = 'button'; hb.id = 'navHome'; hb.appendChild(el('span', 'lb', 'ホーム')); hb.onclick = goHome;
+    side.appendChild(hb);
     GROUPS.forEach(function (g) {
       var box = el('div', 'g-' + g.id);
       box.appendChild(navButton('g:' + g.id, g.label, 'grp', g.id));
@@ -2707,7 +2709,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     if (list.length === 0) { renderList(); return; }
     setDoneMany(list, on);
     bulkLast = { view: view, on: on, rows: list };
-    sel = -1;
+    sel = -1; if (on) { home = true; }
     refresh();
     $('items').scrollTop = 0;
   }
@@ -2784,7 +2786,9 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   }
   function renderOverview(d) {
     var ov = el('div', 'ov');
-    var bar = el('div', 'dbar'); var bk = el('button', 'sbtn back', '一覧を表示 →'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(el('span', 'sp')); bar.appendChild(bk); ov.appendChild(bar);
+    var bar = el('div', 'dbar'); var bk = el('button', 'sbtn back', '一覧を表示 →'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(el('span', 'sp'));
+    var oh = el('button', 'pbtn', '◀ 閉じる'); oh.type = 'button'; oh.id = 'ovHide'; oh.title = '対応状況を閉じる'; oh.onclick = function () { setPanel('noov', true); }; bar.appendChild(oh);
+    bar.appendChild(bk); ov.appendChild(bar);
     ov.appendChild(el('h2', null, '対応状況'));
     var steps = stepList(), firstOpen = -1, k;
     for (k = 0; k < steps.length; k++) { if (steps[k].left > 0) { firstOpen = k; break; } }
@@ -2835,7 +2839,8 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
       '分類内のメールをまとめて確認済みにする場合は、その分類を開き、一覧上部の「一括で確認済みにする」を押します（表示中のメールが対象です。直後であれば「元に戻す」で取り消せます）。',
       '確認済みのメールは、次回以降も一覧では非表示になります。一覧上部の「表示」で、いつでも再表示できます。',
       '確認済みの記録は、この PC のこの画面内にのみ保存されます。Outlook のメールは変更されません。誤って押した場合は、もう一度押すと解除されます。',
-      '分類パネル・一覧パネルは「◀ 閉じる」で閉じられます。画面左端の「＋分類を表示」「＋一覧を表示」で再表示できます。',
+      '対応状況は、ホームでのみ表示されます。分類を開いている間は、選択したメールの内容のみを表示します。左の「ホーム」で、いつでも対応状況に戻れます。',
+      '分類パネル・一覧パネル・対応状況は「◀ 閉じる」で閉じられます。「＋分類を表示」「＋一覧を表示」「＋対応状況を表示」で再表示できます。',
       'キーボード操作：↑↓ で前後のメール、スペースで「確認済みにして次へ」、Enter でメールを開く。'
     ].forEach(function (t) { ol.appendChild(el('li', null, t)); });
     more.appendChild(ol);
@@ -2871,18 +2876,25 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     var pick = -1, k;
     for (k = 0; k < shown.length; k++) { if (!isDone(shown[k])) { pick = shown[k].i; break; } }
     if (pick < 0 && shown.length > 0) { pick = shown[0].i; }
-    sel = pick;
+    sel = pick; home = (sel < 0);
     refresh();
     if (sel >= 0) { select(sel, true); }
   }
   function renderDetail() {
     var d = $('detail'); d.textContent = ''; d.scrollTop = 0;
-    if (sel < 0) { renderOverview(d); return; }
+    if (sel >= 0) { home = false; }
+    if (home) { document.body.classList.add('home'); } else { document.body.classList.remove('home'); }
+    if (sel < 0) {
+      if (home) { renderOverview(d); return; }
+      // 分類を開いていて、メールをえらんでいない：何も出さない（分類パネルをかくしているときだけ、ホームへもどるボタンを出す）
+      var eb = el('div', 'dbar'); var eh = el('button', 'sbtn homebtn', 'ホーム'); eh.type = 'button'; eh.onclick = goHome; eb.appendChild(eh); d.appendChild(eb);
+      return;
+    }
     var r = rows[sel], pos = -1, i;
     for (i = 0; i < shown.length; i++) { if (shown[i].i === sel) { pos = i; break; } }
     var bar = el('div', 'dbar');
     var bk = el('button', 'sbtn back', '← 一覧に戻る'); bk.type = 'button'; bk.onclick = function () { document.body.classList.remove('showd'); }; bar.appendChild(bk);
-    var hm = el('button', 'sbtn homebtn', 'ホーム'); hm.type = 'button'; hm.onclick = function () { sel = -1; document.body.classList.add('showd'); refresh(); }; bar.appendChild(hm);
+    var hm = el('button', 'sbtn homebtn', 'ホーム'); hm.type = 'button'; hm.onclick = goHome; bar.appendChild(hm);
     var pv = el('button', 'sbtn', '↑ 前へ'); pv.type = 'button'; pv.disabled = pos <= 0; pv.onclick = function () { move(-1); }; bar.appendChild(pv);
     var nx = el('button', 'sbtn', '↓ 次へ'); nx.type = 'button'; nx.disabled = pos < 0 || pos >= shown.length - 1; nx.onclick = function () { move(1); }; bar.appendChild(nx);
     if (pos >= 0) { bar.appendChild(el('span', null, (pos + 1) + ' ／ ' + shown.length + ' 件')); }
@@ -2922,10 +2934,11 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
 
   // ---- 動き
   function refresh() { renderSide(); renderProg(); renderList(); renderDetail(); }
-  function setView(v) { view = v; sel = -1; hideDone = prefHide; bulkAsk = null; bulkLast = null; if (document.body.classList.contains('nolist')) { setPanel('nolist', false); } refresh(); $('items').scrollTop = 0; }
+  function goHome() { home = true; sel = -1; document.body.classList.add('showd'); refresh(); }
+  function setView(v) { view = v; sel = -1; home = false; document.body.classList.remove('showd'); hideDone = prefHide; bulkAsk = null; bulkLast = null; if (document.body.classList.contains('nolist')) { setPanel('nolist', false); } refresh(); $('items').scrollTop = 0; }
   function select(i, narrowOpen) {
-    var wasHome = sel < 0;
-    sel = i;
+    var wasHome = home;
+    sel = i; home = false;
     if (wasHome) { renderSide(); }
     if (narrowOpen) { document.body.classList.add('showd'); }
     var its = $('items').children, k;
@@ -2949,7 +2962,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
     if (next < 0) { for (k = 0; k < pos; k++) { if (!isDone(shown[k])) { next = shown[k].i; break; } } }
     var top = $('items').scrollTop;
     if (next >= 0) { sel = next; refresh(); $('items').scrollTop = top; select(sel, document.body.classList.contains('showd')); }
-    else { sel = -1; document.body.classList.add('showd'); refresh(); }   // この分類は終わり。はじめの画面（やること）へ
+    else { goHome(); }   // この分類は終わり。ホーム（対応状況）へ
   }
   function toggleDone(r) {
     bulkAsk = null; bulkLast = null;
@@ -2978,6 +2991,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   $('sideOpen').onclick = function () { setPanel('noside', false); };
   $('listOpen').onclick = function () { setPanel('nolist', false); };
   $('listHide').onclick = function () { setPanel('nolist', true); };
+  $('ovOpen').onclick = function () { setPanel('noov', false); };
   document.addEventListener('keydown', function (ev) {
     var t = ev.target, tag = t && t.tagName ? t.tagName.toLowerCase() : '';
     var asking = !!$('bulkGo');
@@ -2999,6 +3013,7 @@ noscript p{margin:0;padding:14px 16px;background:#fff9e8}
   try { if (window.outerWidth && window.outerWidth < 1200 && window.screen && window.screen.availWidth >= 1200) { window.moveTo(0, 0); window.resizeTo(window.screen.availWidth, window.screen.availHeight); } } catch (e) { }
   if (ui.noside) { document.body.classList.add('noside'); }
   if (ui.nolist) { document.body.classList.add('nolist'); }
+  if (ui.noov) { document.body.classList.add('noov'); }
   document.body.classList.add('showd');
   refresh();
 })();
